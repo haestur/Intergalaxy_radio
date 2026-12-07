@@ -4,7 +4,7 @@ use radio_core::models::{AccountDto, ProviderId};
 use serde::Serialize;
 
 #[cfg(desktop)]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(desktop)]
@@ -487,10 +487,13 @@ fn extract_cookie_auth_for_provider(
         }
         ProviderId::Vk => {
             let on_vk_host = url.host_str().is_some_and(|h| {
-                h == "vk.com" || h.ends_with(".vk.com") || h == "vk.ru" || h.ends_with(".vk.ru")
+                matches!(
+                    h,
+                    "vk.com" | "m.vk.com" | "music.vk.com" | "vk.ru" | "m.vk.ru" | "music.vk.ru"
+                )
             });
             if on_vk_host && !url.path().contains("login") {
-                extract_vk_headers(window)
+                extract_vk_headers(window, url)
             } else {
                 None
             }
@@ -575,8 +578,10 @@ fn extract_ytmusic_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload>
 }
 
 #[cfg(desktop)]
-fn extract_vk_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
+fn extract_vk_headers(window: &tauri::WebviewWindow, current_url: &Url) -> Option<AuthPayload> {
+    let mut has_main_session = false;
     for base in [
+        current_url.as_str(),
         "https://vk.com",
         "https://m.vk.com",
         "https://vk.ru",
@@ -588,22 +593,65 @@ fn extract_vk_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
         let Ok(cookies) = window.cookies_for_url(vk_url) else {
             continue;
         };
-        let has_session = cookies.iter().any(|c| {
+        if cookies.iter().any(|c| {
             (c.name() == "remixsid" || c.name() == "remixdsid") && !c.value().trim().is_empty()
-        });
-        if !has_session {
-            continue;
-        }
-        if let Some(cookie_header) = build_cookie_header(
-            cookies
-                .into_iter()
-                .map(|c| (c.name().to_owned(), c.value().to_owned())),
-        ) {
-            let headers = HashMap::from([("Cookie".to_owned(), cookie_header)]);
-            return Some(AuthPayload::SessionHeaders { headers });
+        }) {
+            has_main_session = true;
+            break;
         }
     }
-    None
+    if !has_main_session {
+        return None;
+    }
+
+    let prefer_ru = current_url.host_str().is_some_and(|h| h.ends_with(".ru"));
+    let origins: [&str; 9] = if prefer_ru {
+        [
+            current_url.as_str(),
+            "https://vk.ru",
+            "https://m.vk.ru",
+            "https://login.vk.ru",
+            "https://id.vk.ru",
+            "https://vk.com",
+            "https://m.vk.com",
+            "https://login.vk.com",
+            "https://id.vk.com",
+        ]
+    } else {
+        [
+            current_url.as_str(),
+            "https://vk.com",
+            "https://m.vk.com",
+            "https://login.vk.com",
+            "https://id.vk.com",
+            "https://vk.ru",
+            "https://m.vk.ru",
+            "https://login.vk.ru",
+            "https://id.vk.ru",
+        ]
+    };
+
+    let mut seen_names = HashSet::new();
+    let mut pairs = Vec::new();
+    for base in origins {
+        let Ok(vk_url) = Url::parse(base) else {
+            continue;
+        };
+        let Ok(cookies) = window.cookies_for_url(vk_url) else {
+            continue;
+        };
+        for c in cookies {
+            let name = c.name().to_owned();
+            if seen_names.insert(name.clone()) {
+                pairs.push((name, c.value().to_owned()));
+            }
+        }
+    }
+
+    build_cookie_header(pairs).map(|cookie_header| {
+        let headers = HashMap::from([("Cookie".to_owned(), cookie_header)]);
+        AuthPayload::SessionHeaders { headers }
+    })
 }
 
 #[cfg(desktop)]
