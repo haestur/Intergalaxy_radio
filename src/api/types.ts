@@ -1,0 +1,129 @@
+export type ProviderId =
+  | "spotify"
+  | "apple"
+  | "ytmusic"
+  | "yandex"
+  | "vk"
+  | "soundcloud";
+
+export type AccountStatus = "active" | "expired" | "disabled";
+
+export type ArtistSyncStatus =
+  | "synced"
+  | "pending"
+  | "not_found"
+  | "needs_manual_link";
+
+export type PlaybackStatus = "stopped" | "buffering" | "playing" | "paused";
+
+export interface AccountDto {
+  id: string;
+  provider: ProviderId;
+  displayName: string | null;
+  status: AccountStatus;
+  lastSyncAt: number | null;
+}
+
+export interface TrackSourceInfo {
+  provider: ProviderId;
+  externalId: string;
+  streamQuality: string | null;
+  isAvailable: boolean;
+}
+
+export interface CanonicalTrack {
+  id: string;
+  isrc: string | null;
+  title: string;
+  artistNames: string;
+  durationMs: number;
+  coverUrl: string | null;
+  isLiked: boolean;
+  sources: TrackSourceInfo[];
+}
+
+export interface ArtistSourceInfo {
+  provider: ProviderId;
+  externalId: string;
+  isLikedRemote: boolean;
+  syncStatus: ArtistSyncStatus;
+}
+
+export interface CanonicalArtist {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+  isLiked: boolean;
+  sources: ArtistSourceInfo[];
+}
+
+export interface PlaylistDto {
+  id: string;
+  title: string;
+  description: string | null;
+  coverUrl: string | null;
+  createdAt: number;
+  updatedAt: number;
+  itemCount: number;
+}
+
+export interface PlaylistItemDto {
+  id: string;
+  playlistId: string;
+  preferredProvider: ProviderId;
+  position: number;
+  addedAt: number;
+  track: CanonicalTrack;
+}
+
+export interface SearchResultDto {
+  localTracks: CanonicalTrack[];
+  onlineTracks: CanonicalTrack[];
+  artists: CanonicalArtist[];
+}
+
+export interface PlayerStateDto {
+  status: PlaybackStatus;
+  currentTrack: CanonicalTrack | null;
+  activeProvider: ProviderId | null;
+  queueTrackIds: string[];
+  currentIndex: number | null;
+  positionMs: number;
+  volume: number;
+  fallbackNotice: string | null;
+}
+
+export interface AppError {
+  code: string;
+  message: string;
+  provider: ProviderId | null;
+}
+
+export interface SyncQueueProgressEvent {
+  pending: number;
+  processing: number;
+  failed: number;
+}
+
+export interface LibraryIndexedEvent {
+  provider: ProviderId;
+  tracksIndexed: number;
+  artistsIndexed: number;
+}
+
+export interface SessionExpiredEvent {
+  provider: ProviderId;
+  reason: string;
+}
+
+export const PROVIDER_META: Record<
+  ProviderId,
+  { code: string; label: string; accentClass: string }
+> = {
+  yandex: { code: "YM", label: "Яндекс Музыка", accentClass: "text-amber-300" },
+  vk: { code: "VK", label: "VK Музыка", accentClass: "text-blue-400" },
+  ytmusic: { code: "YT", label: "YouTube Music", accentClass: "text-rose-400" },
+  spotify: { code: "SP", label: "Spotify", accentClass: "text-emerald-400" },
+  soundcloud: { code: "SC", label: "SoundCloud", accentClass: "text-orange-400" },
+  apple: { code: "AM", label: "Apple Music", accentClass: "text-pink-400" },
+};

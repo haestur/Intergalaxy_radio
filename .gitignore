@@ -1,0 +1,23 @@
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Local databases & env
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Tauri generated mobile artifacts
+src-tauri/gen/
+
+# OS / IDE
+.DS_Store
+Thumbs.db

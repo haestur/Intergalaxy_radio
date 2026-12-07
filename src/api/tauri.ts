@@ -1,0 +1,106 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AccountDto,
+  CanonicalArtist,
+  CanonicalTrack,
+  LibraryIndexedEvent,
+  PlayerStateDto,
+  PlaylistDto,
+  SearchResultDto,
+  SessionExpiredEvent,
+  SyncQueueProgressEvent,
+} from "./types";
+
+function hasTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const tauriApi = {
+  async listAccounts(): Promise<AccountDto[]> {
+    if (!hasTauriRuntime()) return [];
+    return invoke<AccountDto[]>("provider_list_accounts");
+  },
+
+  async searchLibrary(query: string, includeOnline: boolean): Promise<SearchResultDto> {
+    if (!hasTauriRuntime()) {
+      return { localTracks: [], onlineTracks: [], artists: [] };
+    }
+    return invoke<SearchResultDto>("library_search", { query, includeOnline });
+  },
+
+  async getLikedTracks(limit = 100, offset = 0): Promise<CanonicalTrack[]> {
+    if (!hasTauriRuntime()) return [];
+    return invoke<CanonicalTrack[]>("library_get_liked_tracks", { limit, offset });
+  },
+
+  async getArtists(): Promise<CanonicalArtist[]> {
+    if (!hasTauriRuntime()) return [];
+    return invoke<CanonicalArtist[]>("library_get_artists");
+  },
+
+  async listPlaylists(): Promise<PlaylistDto[]> {
+    if (!hasTauriRuntime()) return [];
+    return invoke<PlaylistDto[]>("playlist_list");
+  },
+
+  async createPlaylist(title: string, description: string | null): Promise<PlaylistDto> {
+    return invoke<PlaylistDto>("playlist_create", { title, description });
+  },
+
+  async getPlayerState(): Promise<PlayerStateDto> {
+    if (!hasTauriRuntime()) {
+      return {
+        status: "stopped",
+        currentTrack: null,
+        activeProvider: null,
+        queueTrackIds: [],
+        currentIndex: null,
+        positionMs: 0,
+        volume: 1,
+        fallbackNotice: null,
+      };
+    }
+    return invoke<PlayerStateDto>("player_get_state");
+  },
+
+  async setPlayerVolume(volume: number): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_set_volume", { volume });
+  },
+
+  async onPlayerStateChanged(
+    handler: (payload: PlayerStateDto) => void,
+  ): Promise<UnlistenFn> {
+    if (!hasTauriRuntime()) return () => {};
+    return listen<PlayerStateDto>("player://state-changed", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onSyncQueueUpdated(
+    handler: (payload: SyncQueueProgressEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!hasTauriRuntime()) return () => {};
+    return listen<SyncQueueProgressEvent>("sync://queue-updated", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onLibraryIndexed(
+    handler: (payload: LibraryIndexedEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!hasTauriRuntime()) return () => {};
+    return listen<LibraryIndexedEvent>("library://indexed", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onSessionExpired(
+    handler: (payload: SessionExpiredEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!hasTauriRuntime()) return () => {};
+    return listen<SessionExpiredEvent>("auth://session-expired", (event) => {
+      handler(event.payload);
+    });
+  },
+};

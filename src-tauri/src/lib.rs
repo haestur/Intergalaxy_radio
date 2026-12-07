@@ -1,0 +1,53 @@
+mod commands;
+mod error;
+mod os_media;
+
+use std::sync::Arc;
+
+use radio_core::crypto::InMemorySecretStore;
+use radio_core::db::Database;
+use radio_core::player::PlayerController;
+use tauri::Manager;
+use tokio::sync::Mutex;
+use tracing_subscriber::EnvFilter;
+
+use crate::commands::AppState;
+
+/// Initializes tracing, SQLite storage, and starts the Tauri application.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+
+    let builder = tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let db_path = data_dir.join("intergalactic_radio.db");
+
+            let db = tauri::async_runtime::block_on(Database::connect(&db_path))
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+
+            app.manage(AppState {
+                db,
+                secrets: Arc::new(InMemorySecretStore::new()),
+                player: Mutex::new(PlayerController::new()),
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::provider_list_accounts,
+            commands::library_search,
+            commands::library_get_liked_tracks,
+            commands::library_get_artists,
+            commands::playlist_list,
+            commands::playlist_create,
+            commands::player_get_state,
+            commands::player_set_volume,
+        ]);
+
+    if let Err(err) = builder.run(tauri::generate_context!()) {
+        tracing::error!("error while running tauri application: {err}");
+    }
+}
