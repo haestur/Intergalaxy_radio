@@ -833,12 +833,10 @@ fn collect_vk_audio_values(
                 }
             }
         }
-        serde_json::Value::String(text) => {
-            if text.contains("data-audio") {
-                let remaining = limit.saturating_sub(tracks.len());
-                for track in parse_data_audio_tracks(text, remaining, is_liked) {
-                    push_unique_track(tracks, track);
-                }
+        serde_json::Value::String(text) if text.contains("data-audio") => {
+            let remaining = limit.saturating_sub(tracks.len());
+            for track in parse_data_audio_tracks(text, remaining, is_liked) {
+                push_unique_track(tracks, track);
             }
         }
         _ => {}
