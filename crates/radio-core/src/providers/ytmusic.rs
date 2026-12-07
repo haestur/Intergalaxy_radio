@@ -567,13 +567,11 @@ fn extract_secondary_track_meta(item: &Value) -> (String, u64) {
             .pointer("/navigationEndpoint/browseEndpoint/browseId")
             .and_then(|v| v.as_str())
             .is_some_and(|id| id.starts_with("UC"));
-        if has_artist_endpoint {
-            artists.push(trimmed.to_owned());
-        } else if artists.is_empty()
+        let is_fallback_artist = artists.is_empty()
             && !matches!(trimmed, "Song" | "Video" | "Песня" | "Видео" | "Episode")
             && !trimmed.ends_with("plays")
-            && !trimmed.ends_with("views")
-        {
+            && !trimmed.ends_with("views");
+        if has_artist_endpoint || is_fallback_artist {
             artists.push(trimmed.to_owned());
         }
     }
