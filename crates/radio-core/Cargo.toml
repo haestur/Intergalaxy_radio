@@ -9,12 +9,6 @@ description = "Platform-agnostic core business logic for Intergalactic Radio"
 async-trait.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
-wiremock = "0.6"
