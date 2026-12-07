@@ -3,9 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
+use radio_core::error::{CoreError, ProviderError};
 use radio_core::models::{
     AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, PlayerStateDto, PlaylistDto,
-    ProviderDiagnosticReport, ProviderId, SearchResultDto,
+    PlaylistItemDto, ProviderDiagnosticReport, ProviderId, SearchResultDto, TrackCandidateDto,
 };
 use radio_core::player::PlayerController;
 use radio_core::providers::{
@@ -13,6 +14,9 @@ use radio_core::providers::{
     ProviderRegistry,
 };
 use radio_core::search::aggregated_search;
+use radio_core::sync::{list_sync_targets, sync_provider_library, toggle_track_like_everywhere};
+use serde::Serialize;
+use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -25,6 +29,20 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub providers: ProviderRegistry,
     pub player: Mutex<PlayerController>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionExpiredPayload {
+    provider: ProviderId,
+    reason: String,
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
 }
 
 #[tauri::command]
@@ -138,10 +156,7 @@ pub async fn playlist_create(
     }
 
     let id = Uuid::new_v4().to_string();
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0);
+    let now_unix = now_unix_secs();
 
     let clean_desc = description
         .as_deref()
@@ -151,6 +166,140 @@ pub async fn playlist_create(
     state
         .db
         .create_playlist(&id, clean_title, clean_desc, now_unix)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn provider_sync_library(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    provider: Option<ProviderId>,
+) -> Result<(), AppError> {
+    let targets = list_sync_targets(&state.db, provider)
+        .await
+        .map_err(AppError::from)?;
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let app_state = app.state::<AppState>();
+        let now_unix = now_unix_secs();
+        for target in targets {
+            let res =
+                sync_provider_library(&app_state.db, &app_state.providers, target, now_unix).await;
+            match res {
+                Ok(evt) => {
+                    let _ = app.emit("library://indexed", evt);
+                }
+                Err(CoreError::Provider(ProviderError::AuthExpired { provider: expired })) => {
+                    let _ = app.emit(
+                        "auth://session-expired",
+                        SessionExpiredPayload {
+                            provider: expired,
+                            reason: "Сессия истекла при синхронизации медиатеки".to_owned(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        provider = %target,
+                        error = %err,
+                        "library sync failed for provider"
+                    );
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn track_toggle_like(
+    state: tauri::State<'_, AppState>,
+    track_id: String,
+    liked: bool,
+) -> Result<CanonicalTrack, AppError> {
+    toggle_track_like_everywhere(&state.db, &state.providers, &track_id, liked)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn playlist_get_items(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<PlaylistItemDto>, AppError> {
+    state
+        .db
+        .list_playlist_items(&playlist_id)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn playlist_add_track(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    track: TrackCandidateDto,
+    preferred_provider: ProviderId,
+) -> Result<PlaylistItemDto, AppError> {
+    state
+        .db
+        .add_track_to_playlist(&playlist_id, &track, preferred_provider, now_unix_secs())
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn playlist_remove_item(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    item_id: String,
+) -> Result<(), AppError> {
+    state
+        .db
+        .remove_playlist_item(&playlist_id, &item_id, now_unix_secs())
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn playlist_reorder_item(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+    item_id: String,
+    new_position: u32,
+) -> Result<(), AppError> {
+    state
+        .db
+        .reorder_playlist_item(&playlist_id, &item_id, new_position, now_unix_secs())
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn playlist_export_json(
+    state: tauri::State<'_, AppState>,
+    playlist_id: String,
+) -> Result<String, AppError> {
+    state
+        .db
+        .export_playlist_json(&playlist_id)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn playlist_import_json(
+    state: tauri::State<'_, AppState>,
+    raw_json: String,
+) -> Result<PlaylistDto, AppError> {
+    state
+        .db
+        .import_playlist_json(&raw_json, now_unix_secs())
         .await
         .map_err(AppError::from)
 }

@@ -9,11 +9,13 @@ import type {
   LibraryIndexedEvent,
   PlayerStateDto,
   PlaylistDto,
+  PlaylistItemDto,
   ProviderDiagnosticReport,
   ProviderId,
   SearchResultDto,
   SessionExpiredEvent,
   SyncQueueProgressEvent,
+  TrackCandidateDto,
 } from "./types";
 
 function hasTauriRuntime(): boolean {
@@ -96,6 +98,56 @@ export const tauriApi = {
 
   async createPlaylist(title: string, description: string | null): Promise<PlaylistDto> {
     return invoke<PlaylistDto>("playlist_create", { title, description });
+  },
+
+  async syncLibrary(provider: ProviderId | null = null): Promise<void> {
+    if (!hasTauriRuntime()) return;
+    return invoke<void>("provider_sync_library", { provider });
+  },
+
+  async toggleTrackLike(trackId: string, liked: boolean): Promise<CanonicalTrack> {
+    return invoke<CanonicalTrack>("track_toggle_like", { trackId, liked });
+  },
+
+  async getPlaylistItems(playlistId: string): Promise<PlaylistItemDto[]> {
+    if (!hasTauriRuntime()) return [];
+    return invoke<PlaylistItemDto[]>("playlist_get_items", { playlistId });
+  },
+
+  async addTrackToPlaylist(
+    playlistId: string,
+    track: TrackCandidateDto,
+    preferredProvider: ProviderId,
+  ): Promise<PlaylistItemDto> {
+    return invoke<PlaylistItemDto>("playlist_add_track", {
+      playlistId,
+      track,
+      preferredProvider,
+    });
+  },
+
+  async removePlaylistItem(playlistId: string, itemId: string): Promise<void> {
+    return invoke<void>("playlist_remove_item", { playlistId, itemId });
+  },
+
+  async reorderPlaylistItem(
+    playlistId: string,
+    itemId: string,
+    newPosition: number,
+  ): Promise<void> {
+    return invoke<void>("playlist_reorder_item", {
+      playlistId,
+      itemId,
+      newPosition,
+    });
+  },
+
+  async exportPlaylistJson(playlistId: string): Promise<string> {
+    return invoke<string>("playlist_export_json", { playlistId });
+  },
+
+  async importPlaylistJson(rawJson: string): Promise<PlaylistDto> {
+    return invoke<PlaylistDto>("playlist_import_json", { rawJson });
   },
 
   async getPlayerState(): Promise<PlayerStateDto> {

@@ -20,7 +20,12 @@ import {
   loadAccounts,
   markSessionExpired,
 } from "./stores/accountsStore";
-import { libraryState, loadInitialLibrary } from "./stores/libraryStore";
+import {
+  applyLibraryIndexed,
+  libraryState,
+  loadInitialLibrary,
+  selectPlaylist,
+} from "./stores/libraryStore";
 import {
   applyPlayerEvent,
   playerState,
@@ -59,6 +64,14 @@ export const App: Component = () => {
       .then((fn) => {
         unlistenFns.push(fn);
       });
+    void tauriApi
+      .onLibraryIndexed((evt) => {
+        void applyLibraryIndexed(evt);
+        void loadAccounts();
+      })
+      .then((fn) => {
+        unlistenFns.push(fn);
+      });
 
     onCleanup(() => {
       for (const unlisten of unlistenFns) {
@@ -74,6 +87,10 @@ export const App: Component = () => {
           activeRoute={route()}
           playlists={libraryState.playlists}
           onNavigate={setRoute}
+          onSelectPlaylist={(playlistId) => {
+            void selectPlaylist(playlistId);
+            setRoute("playlists");
+          }}
         />
 
         <main class="min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">

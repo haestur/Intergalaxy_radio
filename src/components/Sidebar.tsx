@@ -7,6 +7,7 @@ export interface SidebarProps {
   activeRoute: AppRoute;
   playlists: PlaylistDto[];
   onNavigate: (route: AppRoute) => void;
+  onSelectPlaylist?: (playlistId: string) => void;
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: AppRoute; label: string }> = [
@@ -61,7 +62,13 @@ export const Sidebar: Component<SidebarProps> = (props) => {
             {(playlist) => (
               <button
                 type="button"
-                onClick={() => props.onNavigate("playlists")}
+                onClick={() => {
+                  if (props.onSelectPlaylist) {
+                    props.onSelectPlaylist(playlist.id);
+                  } else {
+                    props.onNavigate("playlists");
+                  }
+                }}
                 class="flex min-h-10 items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
               >
                 <span class="truncate">{playlist.title}</span>

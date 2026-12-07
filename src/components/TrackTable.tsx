@@ -1,13 +1,16 @@
 import { For, Show, type Component } from "solid-js";
-import type { CanonicalTrack, ProviderId } from "../api/types";
+import type { CanonicalTrack, PlaylistDto, ProviderId } from "../api/types";
 import { ProviderBadge } from "./ProviderBadge";
 
 export interface TrackTableProps {
   tracks: CanonicalTrack[];
   activeTrackId: string | null;
   activeProvider: ProviderId | null;
+  playlists?: PlaylistDto[];
   onPlayTrack: (track: CanonicalTrack) => void;
   onSelectSource?: (trackId: string, provider: ProviderId) => void;
+  onToggleLike?: (track: CanonicalTrack) => void;
+  onAddToPlaylist?: (playlistId: string, track: CanonicalTrack) => void;
 }
 
 function formatDuration(durationMs: number): string {
@@ -18,12 +21,25 @@ function formatDuration(durationMs: number): string {
 }
 
 export const TrackTable: Component<TrackTableProps> = (props) => {
+  const hasActions = () =>
+    Boolean(props.onToggleLike) ||
+    Boolean(props.onAddToPlaylist && (props.playlists?.length ?? 0) > 0);
+
   return (
     <div class="overflow-hidden rounded-xl border border-border-subtle bg-bg-surface">
-      <div class="hidden md:grid md:grid-cols-[1fr_180px_72px] border-b border-border-subtle px-4 py-2.5 text-xs font-medium uppercase tracking-wider text-text-secondary">
+      <div
+        class={`hidden md:grid border-b border-border-subtle px-4 py-2.5 text-xs font-medium uppercase tracking-wider text-text-secondary ${
+          hasActions()
+            ? "md:grid-cols-[1fr_180px_72px_150px]"
+            : "md:grid-cols-[1fr_180px_72px]"
+        }`}
+      >
         <span>Трек / Артист</span>
         <span>Источники</span>
         <span class="text-right">Время</span>
+        <Show when={hasActions()}>
+          <span class="text-right">Действия</span>
+        </Show>
       </div>
 
       <Show
@@ -40,9 +56,11 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
               const isCurrent = () => props.activeTrackId === track.id;
               return (
                 <div
-                  class={`grid grid-cols-1 gap-2 px-4 py-2.5 transition-colors md:grid-cols-[1fr_180px_72px] md:items-center ${
-                    isCurrent() ? "bg-accent-primary/10" : "hover:bg-bg-hover"
-                  }`}
+                  class={`grid grid-cols-1 gap-2 px-4 py-2.5 transition-colors md:items-center ${
+                    hasActions()
+                      ? "md:grid-cols-[1fr_180px_72px_150px]"
+                      : "md:grid-cols-[1fr_180px_72px]"
+                  } ${isCurrent() ? "bg-accent-primary/10" : "hover:bg-bg-hover"}`}
                 >
                   <button
                     type="button"
@@ -81,6 +99,56 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
                   <span class="hidden text-right font-mono text-xs text-text-secondary md:block">
                     {formatDuration(track.durationMs)}
                   </span>
+
+                  <Show when={hasActions()}>
+                    <div class="flex items-center justify-end gap-1.5">
+                      <Show when={props.onToggleLike}>
+                        {(toggleFn) => (
+                          <button
+                            type="button"
+                            aria-label={track.isLiked ? "Убрать лайк" : "Лайк"}
+                            onClick={() => toggleFn()(track)}
+                            class={`inline-flex min-h-9 min-w-9 items-center justify-center rounded-md border px-2 text-xs transition-colors ${
+                              track.isLiked
+                                ? "border-accent-primary/60 bg-accent-primary/15 text-accent-sky"
+                                : "border-border-subtle bg-bg-base text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                            }`}
+                          >
+                            {track.isLiked ? "♥" : "♡"}
+                          </button>
+                        )}
+                      </Show>
+
+                      <Show
+                        when={
+                          props.onAddToPlaylist &&
+                          (props.playlists?.length ?? 0) > 0
+                        }
+                      >
+                        <select
+                          aria-label={`Добавить ${track.title} в плейлист`}
+                          value=""
+                          onChange={(e) => {
+                            const pid = e.currentTarget.value;
+                            if (pid) {
+                              props.onAddToPlaylist?.(pid, track);
+                              e.currentTarget.value = "";
+                            }
+                          }}
+                          class="min-h-9 max-w-[116px] rounded-md border border-border-subtle bg-bg-base px-2 text-xs text-text-secondary focus:border-accent-primary focus:outline-none"
+                        >
+                          <option value="">+ Плейлист</option>
+                          <For each={props.playlists ?? []}>
+                            {(playlist) => (
+                              <option value={playlist.id}>
+                                {playlist.title}
+                              </option>
+                            )}
+                          </For>
+                        </select>
+                      </Show>
+                    </div>
+                  </Show>
                 </div>
               );
             }}

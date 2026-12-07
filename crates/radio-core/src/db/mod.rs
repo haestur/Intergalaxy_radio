@@ -5,12 +5,15 @@ use std::path::Path;
 use std::str::FromStr;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use uuid::Uuid;
 
 use crate::error::StorageError;
+use crate::matcher::{artists_match, normalize_isrc, normalize_label, tracks_match};
 use crate::models::{
     AccountDto, AccountStatus, ArtistSourceInfo, ArtistSyncStatus, CanonicalArtist, CanonicalTrack,
-    PlaylistDto, ProviderId, TrackSourceInfo,
+    ExportedPlaylist, ExportedPlaylistItem, ExternalArtist, ExternalTrack, PlaylistDto,
+    PlaylistItemDto, ProviderId, TrackCandidateDto, TrackSourceInfo,
 };
 
 /// Embedded SQLx migrations from `crates/radio-core/src/db/migrations`.
@@ -77,6 +80,22 @@ struct PlaylistRow {
     created_at: i64,
     updated_at: i64,
     item_count: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct PlaylistItemRow {
+    id: String,
+    playlist_id: String,
+    preferred_provider: String,
+    position: i64,
+    added_at: i64,
+    track_id: String,
+    isrc: Option<String>,
+    title: String,
+    artist_names: String,
+    duration_ms: i64,
+    cover_url: Option<String>,
+    is_liked: i64,
 }
 
 impl Database {
@@ -177,6 +196,20 @@ impl Database {
     ) -> Result<(), StorageError> {
         sqlx::query("UPDATE accounts SET status = ? WHERE provider = ?")
             .bind(status.as_str())
+            .bind(provider.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Updates `last_sync_at` after indexing a provider library snapshot.
+    pub async fn update_account_sync_time(
+        &self,
+        provider: ProviderId,
+        last_sync_at: i64,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE accounts SET last_sync_at = ? WHERE provider = ?")
+            .bind(last_sync_at)
             .bind(provider.as_str())
             .execute(&self.pool)
             .await?;
@@ -347,6 +380,426 @@ impl Database {
         })
     }
 
+    /// Toggles the local `is_liked` flag on a canonical track and returns the updated track.
+    pub async fn toggle_track_like(
+        &self,
+        track_id: &str,
+        liked: bool,
+    ) -> Result<CanonicalTrack, StorageError> {
+        let updated = sqlx::query("UPDATE tracks SET is_liked = ? WHERE id = ?")
+            .bind(i64::from(liked))
+            .bind(track_id)
+            .execute(&self.pool)
+            .await?;
+        if updated.rows_affected() == 0 {
+            return Err(StorageError::NotFound {
+                entity: "track",
+                id: track_id.to_owned(),
+            });
+        }
+
+        let row: TrackRow = sqlx::query_as(
+            "SELECT id, isrc, title, artist_names, duration_ms, cover_url, is_liked
+             FROM tracks WHERE id = ?",
+        )
+        .bind(track_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        self.hydrate_tracks(vec![row])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "track",
+                id: track_id.to_owned(),
+            })
+    }
+
+    /// Lists ordered items inside a hybrid playlist with hydrated canonical tracks.
+    pub async fn list_playlist_items(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<PlaylistItemDto>, StorageError> {
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM playlists WHERE id = ?")
+                .bind(playlist_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound {
+                entity: "playlist",
+                id: playlist_id.to_owned(),
+            });
+        }
+
+        let rows: Vec<PlaylistItemRow> = sqlx::query_as(
+            "SELECT pi.id, pi.playlist_id, pi.preferred_provider, pi.position, pi.added_at,
+                    t.id AS track_id, t.isrc, t.title, t.artist_names,
+                    t.duration_ms, t.cover_url, t.is_liked
+             FROM playlist_items pi
+             JOIN tracks t ON t.id = pi.track_id
+             WHERE pi.playlist_id = ?
+             ORDER BY pi.position ASC, pi.added_at ASC",
+        )
+        .bind(playlist_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let track_rows: Vec<TrackRow> = rows
+            .iter()
+            .map(|r| TrackRow {
+                id: r.track_id.clone(),
+                isrc: r.isrc.clone(),
+                title: r.title.clone(),
+                artist_names: r.artist_names.clone(),
+                duration_ms: r.duration_ms,
+                cover_url: r.cover_url.clone(),
+                is_liked: r.is_liked,
+            })
+            .collect();
+        let hydrated: HashMap<String, CanonicalTrack> = self
+            .hydrate_tracks(track_rows)
+            .await?
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let preferred_provider =
+                ProviderId::from_db_str(&row.preferred_provider).ok_or_else(|| {
+                    StorageError::InvalidData(format!(
+                        "unknown preferred provider `{}`",
+                        row.preferred_provider
+                    ))
+                })?;
+            let track = hydrated
+                .get(&row.track_id)
+                .cloned()
+                .ok_or_else(|| StorageError::NotFound {
+                    entity: "track",
+                    id: row.track_id,
+                })?;
+            items.push(PlaylistItemDto {
+                id: row.id,
+                playlist_id: row.playlist_id,
+                preferred_provider,
+                position: u32::try_from(row.position.max(0)).unwrap_or(0),
+                added_at: row.added_at,
+                track,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Adds a track candidate (persisting and deduplicating sources) to a hybrid playlist.
+    pub async fn add_track_to_playlist(
+        &self,
+        playlist_id: &str,
+        candidate: &TrackCandidateDto,
+        preferred_provider: ProviderId,
+        now_unix: i64,
+    ) -> Result<PlaylistItemDto, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM playlists WHERE id = ?")
+            .bind(playlist_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound {
+                entity: "playlist",
+                id: playlist_id.to_owned(),
+            });
+        }
+
+        let item = add_track_to_playlist_tx(
+            &mut tx,
+            playlist_id,
+            candidate,
+            preferred_provider,
+            now_unix,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(item)
+    }
+
+    /// Removes a track item from a hybrid playlist and compacts item positions.
+    pub async fn remove_playlist_item(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query("DELETE FROM playlist_items WHERE id = ? AND playlist_id = ?")
+            .bind(item_id)
+            .bind(playlist_id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StorageError::NotFound {
+                entity: "playlist_item",
+                id: item_id.to_owned(),
+            });
+        }
+
+        let ids: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM playlist_items WHERE playlist_id = ?
+             ORDER BY position ASC, added_at ASC",
+        )
+        .bind(playlist_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for (idx, (id,)) in ids.into_iter().enumerate() {
+            let pos = i64::try_from(idx).unwrap_or(0);
+            sqlx::query("UPDATE playlist_items SET position = ? WHERE id = ?")
+                .bind(pos)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?")
+            .bind(now_unix)
+            .bind(playlist_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Moves a playlist item to `new_position` and updates ordering in a transaction.
+    pub async fn reorder_playlist_item(
+        &self,
+        playlist_id: &str,
+        item_id: &str,
+        new_position: u32,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let mut ids: Vec<String> = sqlx::query_as::<_, (String,)>(
+            "SELECT id FROM playlist_items WHERE playlist_id = ?
+             ORDER BY position ASC, added_at ASC",
+        )
+        .bind(playlist_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(id,)| id)
+        .collect();
+
+        let Some(current_idx) = ids.iter().position(|id| id == item_id) else {
+            return Err(StorageError::NotFound {
+                entity: "playlist_item",
+                id: item_id.to_owned(),
+            });
+        };
+
+        let moved = ids.remove(current_idx);
+        let target_idx = (new_position as usize).min(ids.len());
+        ids.insert(target_idx, moved);
+
+        for (idx, id) in ids.into_iter().enumerate() {
+            let pos = i64::try_from(idx).unwrap_or(0);
+            sqlx::query("UPDATE playlist_items SET position = ? WHERE id = ?")
+                .bind(pos)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?")
+            .bind(now_unix)
+            .bind(playlist_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Exports a hybrid playlist and all track source bindings into portable JSON.
+    pub async fn export_playlist_json(&self, playlist_id: &str) -> Result<String, StorageError> {
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT title, description FROM playlists WHERE id = ?")
+                .bind(playlist_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((title, description)) = row else {
+            return Err(StorageError::NotFound {
+                entity: "playlist",
+                id: playlist_id.to_owned(),
+            });
+        };
+
+        let playlist_items = self.list_playlist_items(playlist_id).await?;
+        let items = playlist_items
+            .into_iter()
+            .map(|item| ExportedPlaylistItem {
+                preferred_provider: item.preferred_provider,
+                isrc: item.track.isrc,
+                title: item.track.title,
+                artist_names: item.track.artist_names,
+                duration_ms: item.track.duration_ms,
+                cover_url: item.track.cover_url,
+                sources: item.track.sources,
+            })
+            .collect();
+
+        let exported = ExportedPlaylist {
+            version: 1,
+            title,
+            description,
+            items,
+        };
+        serde_json::to_string_pretty(&exported)
+            .map_err(|err| StorageError::InvalidData(format!("playlist JSON encode failed: {err}")))
+    }
+
+    /// Imports a portable JSON playlist into SQLite, deduplicating tracks and sources.
+    pub async fn import_playlist_json(
+        &self,
+        raw_json: &str,
+        now_unix: i64,
+    ) -> Result<PlaylistDto, StorageError> {
+        let parsed: ExportedPlaylist = serde_json::from_str(raw_json).map_err(|err| {
+            StorageError::InvalidData(format!("invalid playlist JSON: {err}"))
+        })?;
+        let clean_title = parsed.title.trim();
+        if clean_title.is_empty() {
+            return Err(StorageError::InvalidData(
+                "imported playlist title must not be empty".to_owned(),
+            ));
+        }
+
+        let clean_desc = parsed
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let playlist_id = Uuid::new_v4().to_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO playlists (id, title, description, cover_url, created_at, updated_at)
+             VALUES (?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(&playlist_id)
+        .bind(clean_title)
+        .bind(clean_desc.as_deref())
+        .bind(now_unix)
+        .bind(now_unix)
+        .execute(&mut *tx)
+        .await?;
+
+        let mut added_count = 0u32;
+        for item in parsed.items {
+            if item.title.trim().is_empty() {
+                continue;
+            }
+            let primary = item
+                .sources
+                .iter()
+                .find(|s| s.provider == item.preferred_provider)
+                .or_else(|| item.sources.first());
+            let Some(primary_src) = primary else {
+                continue;
+            };
+            let candidate = TrackCandidateDto {
+                track_id: None,
+                isrc: item.isrc,
+                title: item.title,
+                artist_names: item.artist_names,
+                duration_ms: item.duration_ms,
+                cover_url: item.cover_url,
+                external_id: primary_src.external_id.clone(),
+                stream_quality: primary_src.stream_quality.clone(),
+                extra_sources: item.sources.clone(),
+            };
+            add_track_to_playlist_tx(
+                &mut tx,
+                &playlist_id,
+                &candidate,
+                primary_src.provider,
+                now_unix,
+            )
+            .await?;
+            added_count = added_count.saturating_add(1);
+        }
+
+        tx.commit().await?;
+        Ok(PlaylistDto {
+            id: playlist_id,
+            title: clean_title.to_owned(),
+            description: clean_desc,
+            cover_url: None,
+            created_at: now_unix,
+            updated_at: now_unix,
+            item_count: added_count,
+        })
+    }
+
+    /// Persists a provider's liked tracks and artists into SQLite with matcher deduplication.
+    pub async fn upsert_external_library_snapshot(
+        &self,
+        tracks: &[ExternalTrack],
+        artists: &[ExternalArtist],
+        now_unix: i64,
+    ) -> Result<(usize, usize), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let mut existing_tracks = load_existing_tracks_tx(&mut tx).await?;
+        let mut source_to_track = load_track_source_map_tx(&mut tx).await?;
+
+        let mut tracks_indexed = 0usize;
+        for ext in tracks {
+            if ext.title.trim().is_empty() {
+                continue;
+            }
+            let track_id = upsert_external_track_tx(
+                &mut tx,
+                ext,
+                &mut existing_tracks,
+                &mut source_to_track,
+                now_unix,
+            )
+            .await?;
+            if ext.is_liked {
+                sqlx::query("UPDATE tracks SET is_liked = 1 WHERE id = ?")
+                    .bind(&track_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tracks_indexed += 1;
+        }
+
+        let mut existing_artists = load_existing_artists_tx(&mut tx).await?;
+        let mut source_to_artist = load_artist_source_map_tx(&mut tx).await?;
+        let mut artists_indexed = 0usize;
+        for ext in artists {
+            if ext.name.trim().is_empty() {
+                continue;
+            }
+            upsert_external_artist_tx(
+                &mut tx,
+                ext,
+                &mut existing_artists,
+                &mut source_to_artist,
+            )
+            .await?;
+            artists_indexed += 1;
+        }
+
+        tx.commit().await?;
+        Ok((tracks_indexed, artists_indexed))
+    }
+
     async fn hydrate_tracks(
         &self,
         rows: Vec<TrackRow>,
@@ -450,6 +903,419 @@ fn sanitize_fts5_query(raw: &str) -> Option<String> {
     } else {
         Some(tokens.join(" "))
     }
+}
+
+async fn add_track_to_playlist_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    playlist_id: &str,
+    candidate: &TrackCandidateDto,
+    preferred_provider: ProviderId,
+    now_unix: i64,
+) -> Result<PlaylistItemDto, StorageError> {
+    let clean_title = candidate.title.trim();
+    if clean_title.is_empty() {
+        return Err(StorageError::InvalidData(
+            "track title must not be empty".to_owned(),
+        ));
+    }
+
+    let primary_ext = ExternalTrack {
+        provider: preferred_provider,
+        external_id: candidate.external_id.clone(),
+        isrc: normalize_isrc(candidate.isrc.as_deref()),
+        title: clean_title.to_owned(),
+        artist_names: candidate.artist_names.trim().to_owned(),
+        duration_ms: candidate.duration_ms,
+        cover_url: candidate.cover_url.clone(),
+        stream_quality: candidate.stream_quality.clone(),
+        is_liked: false,
+    };
+
+    let mut existing_tracks = load_existing_tracks_tx(tx).await?;
+    let mut source_to_track = load_track_source_map_tx(tx).await?;
+
+    let track_id = if let Some(ref explicit_id) = candidate.track_id {
+        let found: Option<(String,)> = sqlx::query_as("SELECT id FROM tracks WHERE id = ?")
+            .bind(explicit_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+        if let Some((existing_id,)) = found {
+            insert_track_source_tx(
+                tx,
+                &existing_id,
+                preferred_provider,
+                &candidate.external_id,
+                candidate.stream_quality.as_deref(),
+                true,
+                &mut source_to_track,
+            )
+            .await?;
+            existing_id
+        } else {
+            upsert_external_track_tx(
+                tx,
+                &primary_ext,
+                &mut existing_tracks,
+                &mut source_to_track,
+                now_unix,
+            )
+            .await?
+        }
+    } else {
+        upsert_external_track_tx(
+            tx,
+            &primary_ext,
+            &mut existing_tracks,
+            &mut source_to_track,
+            now_unix,
+        )
+        .await?
+    };
+
+    for extra in &candidate.extra_sources {
+        insert_track_source_tx(
+            tx,
+            &track_id,
+            extra.provider,
+            &extra.external_id,
+            extra.stream_quality.as_deref(),
+            extra.is_available,
+            &mut source_to_track,
+        )
+        .await?;
+    }
+
+    let (next_pos,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?",
+    )
+    .bind(playlist_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let item_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO playlist_items (id, playlist_id, track_id, preferred_provider, position, added_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&item_id)
+    .bind(playlist_id)
+    .bind(&track_id)
+    .bind(preferred_provider.as_str())
+    .bind(next_pos)
+    .bind(now_unix)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("UPDATE playlists SET updated_at = ? WHERE id = ?")
+        .bind(now_unix)
+        .bind(playlist_id)
+        .execute(&mut **tx)
+        .await?;
+
+    let row: TrackRow = sqlx::query_as(
+        "SELECT id, isrc, title, artist_names, duration_ms, cover_url, is_liked
+         FROM tracks WHERE id = ?",
+    )
+    .bind(&track_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let source_rows: Vec<TrackSourceRow> = sqlx::query_as(
+        "SELECT track_id, provider, external_id, stream_quality, is_available
+         FROM track_sources WHERE track_id = ?",
+    )
+    .bind(&track_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut sources = Vec::with_capacity(source_rows.len());
+    for src in source_rows {
+        let provider = ProviderId::from_db_str(&src.provider).ok_or_else(|| {
+            StorageError::InvalidData(format!("unknown provider `{}`", src.provider))
+        })?;
+        sources.push(TrackSourceInfo {
+            provider,
+            external_id: src.external_id,
+            stream_quality: src.stream_quality,
+            is_available: src.is_available != 0,
+        });
+    }
+
+    let track = CanonicalTrack {
+        id: row.id,
+        isrc: row.isrc,
+        title: row.title,
+        artist_names: row.artist_names,
+        duration_ms: u64::try_from(row.duration_ms.max(0)).unwrap_or(0),
+        cover_url: row.cover_url,
+        is_liked: row.is_liked != 0,
+        sources,
+    };
+
+    Ok(PlaylistItemDto {
+        id: item_id,
+        playlist_id: playlist_id.to_owned(),
+        preferred_provider,
+        position: u32::try_from(next_pos.max(0)).unwrap_or(0),
+        added_at: now_unix,
+        track,
+    })
+}
+
+async fn load_existing_tracks_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<(String, ExternalTrack)>, StorageError> {
+    let rows: Vec<TrackRow> = sqlx::query_as(
+        "SELECT id, isrc, title, artist_names, duration_ms, cover_url, is_liked FROM tracks",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let ext = ExternalTrack {
+                provider: ProviderId::Yandex,
+                external_id: row.id.clone(),
+                isrc: row.isrc,
+                title: row.title,
+                artist_names: row.artist_names,
+                duration_ms: u64::try_from(row.duration_ms.max(0)).unwrap_or(0),
+                cover_url: row.cover_url,
+                stream_quality: None,
+                is_liked: row.is_liked != 0,
+            };
+            (row.id, ext)
+        })
+        .collect())
+}
+
+async fn load_track_source_map_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<HashMap<(String, String), String>, StorageError> {
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT provider, external_id, track_id FROM track_sources")
+            .fetch_all(&mut **tx)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(p, ext_id, tid)| ((p, ext_id), tid))
+        .collect())
+}
+
+async fn insert_track_source_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    track_id: &str,
+    provider: ProviderId,
+    external_id: &str,
+    stream_quality: Option<&str>,
+    is_available: bool,
+    source_to_track: &mut HashMap<(String, String), String>,
+) -> Result<(), StorageError> {
+    let key = (provider.as_str().to_owned(), external_id.to_owned());
+    if source_to_track.contains_key(&key) {
+        return Ok(());
+    }
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT OR IGNORE INTO track_sources
+         (id, track_id, provider, external_id, stream_quality, is_available)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(track_id)
+    .bind(provider.as_str())
+    .bind(external_id)
+    .bind(stream_quality)
+    .bind(i64::from(is_available))
+    .execute(&mut **tx)
+    .await?;
+    source_to_track.insert(key, track_id.to_owned());
+    Ok(())
+}
+
+async fn upsert_external_track_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ext: &ExternalTrack,
+    existing_tracks: &mut Vec<(String, ExternalTrack)>,
+    source_to_track: &mut HashMap<(String, String), String>,
+    now_unix: i64,
+) -> Result<String, StorageError> {
+    let key = (ext.provider.as_str().to_owned(), ext.external_id.clone());
+    if let Some(existing_id) = source_to_track.get(&key) {
+        return Ok(existing_id.clone());
+    }
+
+    if let Some((matched_id, matched_ext)) = existing_tracks
+        .iter_mut()
+        .find(|(_, cur)| tracks_match(cur, ext))
+    {
+        if let (None, Some(clean_isrc)) = (&matched_ext.isrc, normalize_isrc(ext.isrc.as_deref())) {
+            sqlx::query("UPDATE tracks SET isrc = ? WHERE id = ? AND isrc IS NULL")
+                .bind(&clean_isrc)
+                .bind(&*matched_id)
+                .execute(&mut **tx)
+                .await?;
+            matched_ext.isrc = Some(clean_isrc);
+        }
+        if let (None, Some(cover)) = (&matched_ext.cover_url, ext.cover_url.as_ref()) {
+            sqlx::query("UPDATE tracks SET cover_url = ? WHERE id = ? AND cover_url IS NULL")
+                .bind(cover)
+                .bind(&*matched_id)
+                .execute(&mut **tx)
+                .await?;
+            matched_ext.cover_url = Some(cover.clone());
+        }
+        insert_track_source_tx(
+            tx,
+            matched_id,
+            ext.provider,
+            &ext.external_id,
+            ext.stream_quality.as_deref(),
+            true,
+            source_to_track,
+        )
+        .await?;
+        return Ok(matched_id.clone());
+    }
+
+    let track_id = Uuid::new_v4().to_string();
+    let norm_title = normalize_label(&ext.title);
+    let clean_isrc = normalize_isrc(ext.isrc.as_deref());
+    let dur_i64 = i64::try_from(ext.duration_ms).unwrap_or(i64::MAX);
+
+    sqlx::query(
+        "INSERT INTO tracks
+         (id, isrc, title, normalized_title, artist_names, duration_ms, cover_url, is_liked, added_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&track_id)
+    .bind(clean_isrc.as_deref())
+    .bind(ext.title.trim())
+    .bind(&norm_title)
+    .bind(ext.artist_names.trim())
+    .bind(dur_i64)
+    .bind(ext.cover_url.as_deref())
+    .bind(i64::from(ext.is_liked))
+    .bind(now_unix)
+    .execute(&mut **tx)
+    .await?;
+
+    insert_track_source_tx(
+        tx,
+        &track_id,
+        ext.provider,
+        &ext.external_id,
+        ext.stream_quality.as_deref(),
+        true,
+        source_to_track,
+    )
+    .await?;
+
+    let mut stored = ext.clone();
+    stored.isrc = clean_isrc;
+    existing_tracks.push((track_id.clone(), stored));
+    Ok(track_id)
+}
+
+async fn load_existing_artists_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<(String, ExternalArtist)>, StorageError> {
+    let rows: Vec<ArtistRow> =
+        sqlx::query_as("SELECT id, name, avatar_url, is_liked FROM artists")
+            .fetch_all(&mut **tx)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let ext = ExternalArtist {
+                provider: ProviderId::Yandex,
+                external_id: row.id.clone(),
+                name: row.name,
+                avatar_url: row.avatar_url,
+                sample_titles: Vec::new(),
+            };
+            (row.id, ext)
+        })
+        .collect())
+}
+
+async fn load_artist_source_map_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<HashMap<(String, String), String>, StorageError> {
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT provider, external_id, artist_id FROM artist_sources")
+            .fetch_all(&mut **tx)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(p, ext_id, aid)| ((p, ext_id), aid))
+        .collect())
+}
+
+async fn upsert_external_artist_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    ext: &ExternalArtist,
+    existing_artists: &mut Vec<(String, ExternalArtist)>,
+    source_to_artist: &mut HashMap<(String, String), String>,
+) -> Result<String, StorageError> {
+    let key = (ext.provider.as_str().to_owned(), ext.external_id.clone());
+    if let Some(existing_id) = source_to_artist.get(&key) {
+        sqlx::query("UPDATE artists SET is_liked = 1 WHERE id = ?")
+            .bind(existing_id)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "UPDATE artist_sources SET is_liked_remote = 1, sync_status = 'synced'
+             WHERE provider = ? AND external_id = ?",
+        )
+        .bind(ext.provider.as_str())
+        .bind(&ext.external_id)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(existing_id.clone());
+    }
+
+    let artist_id = if let Some((matched_id, _)) = existing_artists
+        .iter()
+        .find(|(_, cur)| artists_match(cur, ext))
+    {
+        sqlx::query("UPDATE artists SET is_liked = 1 WHERE id = ?")
+            .bind(matched_id)
+            .execute(&mut **tx)
+            .await?;
+        matched_id.clone()
+    } else {
+        let new_id = Uuid::new_v4().to_string();
+        let norm_name = normalize_label(&ext.name);
+        sqlx::query(
+            "INSERT INTO artists (id, name, normalized_name, avatar_url, is_liked)
+             VALUES (?, ?, ?, ?, 1)",
+        )
+        .bind(&new_id)
+        .bind(ext.name.trim())
+        .bind(&norm_name)
+        .bind(ext.avatar_url.as_deref())
+        .execute(&mut **tx)
+        .await?;
+        existing_artists.push((new_id.clone(), ext.clone()));
+        new_id
+    };
+
+    let src_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT OR IGNORE INTO artist_sources
+         (id, artist_id, provider, external_id, is_liked_remote, sync_status)
+         VALUES (?, ?, ?, ?, 1, 'synced')",
+    )
+    .bind(src_id)
+    .bind(&artist_id)
+    .bind(ext.provider.as_str())
+    .bind(&ext.external_id)
+    .execute(&mut **tx)
+    .await?;
+    source_to_artist.insert(key, artist_id.clone());
+    Ok(artist_id)
 }
 
 #[cfg(test)]
@@ -598,5 +1464,164 @@ mod tests {
             .expect("delete account");
         let after = db.list_accounts().await.expect("list after delete");
         assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hybrid_playlist_crud_reorder_and_export_import() {
+        let db = Database::connect_in_memory()
+            .await
+            .expect("in-memory db init");
+
+        let playlist = db
+            .create_playlist("Космический микс", Some("VK + YT + Yandex"), 1_700_000_000)
+            .await
+            .expect("create playlist");
+
+        let vk_track = TrackCandidateDto {
+            track_id: None,
+            isrc: None,
+            title: "Трасса Е-95".to_owned(),
+            artist_names: "Алиса".to_owned(),
+            duration_ms: 215_000,
+            cover_url: None,
+            external_id: "123_456".to_owned(),
+            stream_quality: Some("mp3_320".to_owned()),
+            extra_sources: Vec::new(),
+        };
+        let yt_track = TrackCandidateDto {
+            track_id: None,
+            isrc: Some("USRC17607839".to_owned()),
+            title: "Starlight".to_owned(),
+            artist_names: "Muse".to_owned(),
+            duration_ms: 240_000,
+            cover_url: None,
+            external_id: "yt-star".to_owned(),
+            stream_quality: Some("opus_251".to_owned()),
+            extra_sources: vec![TrackSourceInfo {
+                provider: ProviderId::Yandex,
+                external_id: "ym-star".to_owned(),
+                stream_quality: Some("flac".to_owned()),
+                is_available: true,
+            }],
+        };
+
+        let item1 = db
+            .add_track_to_playlist(&playlist.id, &vk_track, ProviderId::Vk, 1_700_000_010)
+            .await
+            .expect("add vk track");
+        let item2 = db
+            .add_track_to_playlist(&playlist.id, &yt_track, ProviderId::Ytmusic, 1_700_000_020)
+            .await
+            .expect("add yt track");
+        assert_eq!(item1.position, 0);
+        assert_eq!(item2.position, 1);
+        assert_eq!(item2.track.sources.len(), 2);
+
+        db.reorder_playlist_item(&playlist.id, &item2.id, 0, 1_700_000_030)
+            .await
+            .expect("reorder item");
+        let reordered = db
+            .list_playlist_items(&playlist.id)
+            .await
+            .expect("list items");
+        assert_eq!(reordered[0].track.title, "Starlight");
+        assert_eq!(reordered[0].preferred_provider, ProviderId::Ytmusic);
+        assert_eq!(reordered[1].track.title, "Трасса Е-95");
+
+        let exported_json = db
+            .export_playlist_json(&playlist.id)
+            .await
+            .expect("export json");
+        let imported = db
+            .import_playlist_json(&exported_json, 1_700_000_040)
+            .await
+            .expect("import json");
+        assert_eq!(imported.item_count, 2);
+
+        let imported_items = db
+            .list_playlist_items(&imported.id)
+            .await
+            .expect("list imported items");
+        assert_eq!(imported_items[0].track.title, "Starlight");
+        assert_eq!(imported_items[0].track.sources.len(), 2);
+
+        db.remove_playlist_item(&playlist.id, &item2.id, 1_700_000_050)
+            .await
+            .expect("remove item");
+        let after_remove = db
+            .list_playlist_items(&playlist.id)
+            .await
+            .expect("after remove");
+        assert_eq!(after_remove.len(), 1);
+        assert_eq!(after_remove[0].position, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_import_deduplicates_tracks_and_artists() {
+        let db = Database::connect_in_memory()
+            .await
+            .expect("in-memory db init");
+
+        let tracks = vec![
+            ExternalTrack {
+                provider: ProviderId::Spotify,
+                external_id: "sp-1".to_owned(),
+                isrc: Some("USRC17607839".to_owned()),
+                title: "Starlight (Remastered)".to_owned(),
+                artist_names: "Muse".to_owned(),
+                duration_ms: 240_000,
+                cover_url: None,
+                stream_quality: Some("ogg_320".to_owned()),
+                is_liked: true,
+            },
+            ExternalTrack {
+                provider: ProviderId::Yandex,
+                external_id: "ym-1".to_owned(),
+                isrc: Some("USRC17607839".to_owned()),
+                title: "Starlight".to_owned(),
+                artist_names: "Muse".to_owned(),
+                duration_ms: 240_500,
+                cover_url: Some("https://img.example.com/1.jpg".to_owned()),
+                stream_quality: Some("flac".to_owned()),
+                is_liked: true,
+            },
+        ];
+        let artists = vec![
+            ExternalArtist {
+                provider: ProviderId::Spotify,
+                external_id: "sp-muse".to_owned(),
+                name: "Muse".to_owned(),
+                avatar_url: None,
+                sample_titles: vec![],
+            },
+            ExternalArtist {
+                provider: ProviderId::Yandex,
+                external_id: "ym-muse".to_owned(),
+                name: "MUSE".to_owned(),
+                avatar_url: None,
+                sample_titles: vec![],
+            },
+        ];
+
+        let (t_cnt, a_cnt) = db
+            .upsert_external_library_snapshot(&tracks, &artists, 1_700_000_000)
+            .await
+            .expect("snapshot upsert");
+        assert_eq!(t_cnt, 2);
+        assert_eq!(a_cnt, 2);
+
+        let liked = db.get_liked_tracks(10, 0).await.expect("liked tracks");
+        assert_eq!(liked.len(), 1);
+        assert_eq!(liked[0].sources.len(), 2);
+
+        let db_artists = db.list_artists().await.expect("list artists");
+        assert_eq!(db_artists.len(), 1);
+        assert_eq!(db_artists[0].sources.len(), 2);
+
+        let toggled = db
+            .toggle_track_like(&liked[0].id, false)
+            .await
+            .expect("toggle like");
+        assert!(!toggled.is_liked);
     }
 }

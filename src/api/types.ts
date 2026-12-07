@@ -94,6 +94,18 @@ export interface PlaylistItemDto {
   track: CanonicalTrack;
 }
 
+export interface TrackCandidateDto {
+  trackId: string | null;
+  isrc: string | null;
+  title: string;
+  artistNames: string;
+  durationMs: number;
+  coverUrl: string | null;
+  externalId: string;
+  streamQuality: string | null;
+  extraSources: TrackSourceInfo[];
+}
+
 export interface ProviderSearchDiagnostic {
   provider: ProviderId;
   ok: boolean;

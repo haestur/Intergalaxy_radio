@@ -387,6 +387,55 @@ pub struct TrackCandidateDto {
     pub external_id: String,
     /// Optional quality label.
     pub stream_quality: Option<String>,
+    /// Additional provider sources merged onto this track candidate.
+    #[serde(default)]
+    pub extra_sources: Vec<TrackSourceInfo>,
+}
+
+/// Payload emitted via `library://indexed` after importing a provider's library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryIndexedEvent {
+    /// Provider whose library was indexed.
+    pub provider: ProviderId,
+    /// Number of tracks linked or persisted from this provider snapshot.
+    pub tracks_indexed: usize,
+    /// Number of artists linked or persisted from this provider snapshot.
+    pub artists_indexed: usize,
+}
+
+/// Portable JSON payload for exporting and importing hybrid playlists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedPlaylist {
+    /// Export schema version (`1`).
+    pub version: u32,
+    /// Playlist title.
+    pub title: String,
+    /// Optional playlist description.
+    pub description: Option<String>,
+    /// Ordered playlist track items.
+    pub items: Vec<ExportedPlaylistItem>,
+}
+
+/// Single exported track item inside [`ExportedPlaylist`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedPlaylistItem {
+    /// Preferred provider to attempt first during playback.
+    pub preferred_provider: ProviderId,
+    /// Optional ISRC code.
+    pub isrc: Option<String>,
+    /// Track title.
+    pub title: String,
+    /// Formatted artist names.
+    pub artist_names: String,
+    /// Duration in milliseconds.
+    pub duration_ms: u64,
+    /// Optional cover image URL.
+    pub cover_url: Option<String>,
+    /// All known provider sources for this track.
+    pub sources: Vec<TrackSourceInfo>,
 }
 
 /// Diagnostic status of a single provider during aggregated search.

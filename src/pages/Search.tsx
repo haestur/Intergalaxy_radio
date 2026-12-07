@@ -1,13 +1,28 @@
 import { createSignal, For, Show, type Component } from "solid-js";
-import { PROVIDER_META } from "../api/types";
+import { PROVIDER_META, type CanonicalTrack } from "../api/types";
 import { ProviderBadge } from "../components/ProviderBadge";
 import { TrackTable } from "../components/TrackTable";
-import { libraryState, runSearch } from "../stores/libraryStore";
+import {
+  addCanonicalTrackToPlaylist,
+  libraryState,
+  runSearch,
+  toggleTrackLike,
+} from "../stores/libraryStore";
 import { playerState } from "../stores/playerStore";
 
 export const SearchPage: Component = () => {
   const [query, setQuery] = createSignal("");
   const [includeOnline, setIncludeOnline] = createSignal(true);
+  const [notice, setNotice] = createSignal<string | null>(null);
+
+  const handleAddToPlaylist = async (
+    playlistId: string,
+    title: string,
+    track: CanonicalTrack,
+  ) => {
+    await addCanonicalTrackToPlaylist(playlistId, track);
+    setNotice(`Трек «${title}» добавлен в плейлист`);
+  };
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault();
@@ -113,6 +128,14 @@ export const SearchPage: Component = () => {
         </div>
       </Show>
 
+      <Show when={notice()}>
+        {(msg) => (
+          <div class="rounded-lg border border-accent-sky/30 bg-accent-sky/10 px-3 py-2 text-xs text-text-primary">
+            {msg()}
+          </div>
+        )}
+      </Show>
+
       <Show when={libraryState.searchResult.onlineTracks.length > 0}>
         <div class="flex flex-col gap-2">
           <h2 class="text-xs font-medium uppercase tracking-wider text-text-secondary">
@@ -122,7 +145,11 @@ export const SearchPage: Component = () => {
             tracks={libraryState.searchResult.onlineTracks}
             activeTrackId={playerState.currentTrack?.id ?? null}
             activeProvider={playerState.activeProvider}
+            playlists={libraryState.playlists}
             onPlayTrack={() => {}}
+            onAddToPlaylist={(playlistId, track) => {
+              void handleAddToPlaylist(playlistId, track.title, track);
+            }}
           />
         </div>
       </Show>
@@ -135,7 +162,14 @@ export const SearchPage: Component = () => {
           tracks={libraryState.searchResult.localTracks}
           activeTrackId={playerState.currentTrack?.id ?? null}
           activeProvider={playerState.activeProvider}
+          playlists={libraryState.playlists}
           onPlayTrack={() => {}}
+          onToggleLike={(track) => {
+            void toggleTrackLike(track.id, !track.isLiked);
+          }}
+          onAddToPlaylist={(playlistId, track) => {
+            void handleAddToPlaylist(playlistId, track.title, track);
+          }}
         />
       </div>
     </section>
