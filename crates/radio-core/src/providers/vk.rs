@@ -420,12 +420,9 @@ impl MusicProvider for VkMusicProvider {
                         match self.mint_web_token(&creds.headers).await {
                             Ok(web_tok) => {
                                 creds.access_token = Some(web_tok.access_token.clone());
-                                let _ = save_credentials(
-                                    self.secrets.as_ref(),
-                                    ProviderId::Vk,
-                                    &creds,
-                                )
-                                .await;
+                                let _ =
+                                    save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
+                                        .await;
                                 match self
                                     .call_method::<VkAudioList>(
                                         "audio.search",
@@ -436,7 +433,11 @@ impl MusicProvider for VkMusicProvider {
                                     .await
                                 {
                                     Ok(list) if !list.items.is_empty() => {
-                                        return Ok(list.items.into_iter().map(Into::into).collect());
+                                        return Ok(list
+                                            .items
+                                            .into_iter()
+                                            .map(Into::into)
+                                            .collect());
                                     }
                                     Ok(_) => {
                                         api_failure =

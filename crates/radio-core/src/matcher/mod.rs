@@ -350,7 +350,10 @@ pub fn deduplicate_artists(external_artists: Vec<ExternalArtist>) -> Vec<Canonic
             if canonical.avatar_url.is_none() {
                 canonical.avatar_url = ext.avatar_url;
             }
-            let already_has = canonical.sources.iter().any(|s| s.provider == source.provider);
+            let already_has = canonical
+                .sources
+                .iter()
+                .any(|s| s.provider == source.provider);
             if !already_has {
                 canonical.sources.push(source);
             }
