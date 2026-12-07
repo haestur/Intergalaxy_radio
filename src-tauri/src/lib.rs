@@ -109,10 +109,7 @@ pub fn run() {
     }
 }
 
-async fn run_os_media_loop(
-    app: tauri::AppHandle,
-    mut rx: mpsc::UnboundedReceiver<OsMediaAction>,
-) {
+async fn run_os_media_loop(app: tauri::AppHandle, mut rx: mpsc::UnboundedReceiver<OsMediaAction>) {
     while let Some(action) = rx.recv().await {
         let state = app.state::<AppState>();
         let mut guard = state.player.lock().await;

@@ -168,8 +168,8 @@ mod desktop {
         while let Ok(update) = rx.recv() {
             if let Some(track) = &update.track {
                 if last_track_id.as_deref() != Some(track.id.as_str()) {
-                    let duration = (track.duration_ms > 0)
-                        .then(|| Duration::from_millis(track.duration_ms));
+                    let duration =
+                        (track.duration_ms > 0).then(|| Duration::from_millis(track.duration_ms));
                     let _ = controls.set_metadata(MediaMetadata {
                         title: Some(&track.title),
                         artist: (!track.artist.is_empty()).then_some(track.artist.as_str()),

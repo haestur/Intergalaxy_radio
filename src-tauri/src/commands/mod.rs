@@ -581,7 +581,9 @@ pub async fn player_set_volume(
     }
 
     let mut guard = state.player.lock().await;
-    let dto = guard.set_volume_with_sink(&*state.audio_sink, volume).await?;
+    let dto = guard
+        .set_volume_with_sink(&*state.audio_sink, volume)
+        .await?;
     emit_player_state(&app, &state.os_media, &dto);
     Ok(dto)
 }

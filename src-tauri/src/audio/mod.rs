@@ -176,7 +176,9 @@ mod desktop_rodio {
         }
 
         pub fn set_volume(&self, volume: f32) {
-            let _ = self.cmd_tx.send(RodioCmd::SetVolume(volume.clamp(0.0, 1.0)));
+            let _ = self
+                .cmd_tx
+                .send(RodioCmd::SetVolume(volume.clamp(0.0, 1.0)));
         }
 
         pub fn stop(&self) {
@@ -302,10 +304,7 @@ mod desktop_rodio {
                 RodioCmd::Load { reply, .. } | RodioCmd::Seek { reply, .. } => {
                     let _ = reply.send(Err("desktop audio output unavailable".to_owned()));
                 }
-                RodioCmd::Pause
-                | RodioCmd::Resume
-                | RodioCmd::SetVolume(_)
-                | RodioCmd::Stop => {}
+                RodioCmd::Pause | RodioCmd::Resume | RodioCmd::SetVolume(_) | RodioCmd::Stop => {}
             }
         }
     }
@@ -402,7 +401,9 @@ impl HybridAudioSink {
             .headers(header_map)
             .send()
             .await
-            .map_err(|err| PlayerError::StreamUnavailable(format!("audio request failed: {err}")))?;
+            .map_err(|err| {
+                PlayerError::StreamUnavailable(format!("audio request failed: {err}"))
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -566,10 +567,7 @@ fn requires_browser_decoder(url: &str, mime_type: &str) -> bool {
         || path_lower.ends_with(".webm")
 }
 
-fn build_header_map(
-    headers: &HashMap<String, String>,
-    range_header: Option<&str>,
-) -> HeaderMap {
+fn build_header_map(headers: &HashMap<String, String>, range_header: Option<&str>) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (k, v) in headers {
         if let (Ok(name), Ok(val)) = (
@@ -611,7 +609,9 @@ async fn handle_proxy_connection(
     let req_bytes = read_http_head(&mut socket).await?;
     let head_str = String::from_utf8_lossy(&req_bytes);
     let mut lines = head_str.lines();
-    let request_line = lines.next().ok_or_else(|| "empty HTTP request".to_owned())?;
+    let request_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP request".to_owned())?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
@@ -850,17 +850,16 @@ fn rewrite_uri_attribute(
     format!("{before}{proxied}{after}")
 }
 
-fn build_hls_segment_url(
-    proxy: &ProxyState,
-    abs_url: &str,
-    recorded: &mut Vec<String>,
-) -> String {
+fn build_hls_segment_url(proxy: &ProxyState, abs_url: &str, recorded: &mut Vec<String>) -> String {
     if !abs_url.starts_with("https://") && !abs_url.starts_with("http://") {
         return abs_url.to_owned();
     }
     recorded.push(abs_url.to_owned());
     let encoded = URL_SAFE_NO_PAD.encode(abs_url.as_bytes());
-    format!("http://127.0.0.1:{}/hls/{}?u={encoded}", proxy.port, proxy.token)
+    format!(
+        "http://127.0.0.1:{}/hls/{}?u={encoded}",
+        proxy.port, proxy.token
+    )
 }
 
 async fn read_http_head(socket: &mut TcpStream) -> Result<Vec<u8>, String> {
@@ -925,12 +924,8 @@ mod tests {
             "seg1.ts\n",
             "https://cdn.example.com/seg2.ts\n",
         );
-        let rewritten = rewrite_hls_playlist(
-            manifest,
-            "https://cdn.example.com/hls/master.m3u8",
-            &state,
-        )
-        .await;
+        let rewritten =
+            rewrite_hls_playlist(manifest, "https://cdn.example.com/hls/master.m3u8", &state).await;
 
         assert!(rewritten.contains("http://127.0.0.1:43210/hls/secret123?u="));
         let allowed = state.allowed_hls_urls.read().await;
@@ -961,8 +956,11 @@ mod tests {
         let sink = HybridAudioSink::new().await.expect("sink");
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_owned(), "Bearer secret".to_owned());
-        sink.set_proxy_target(format!("http://127.0.0.1:{upstream_port}/track.mp3"), headers)
-            .await;
+        sink.set_proxy_target(
+            format!("http://127.0.0.1:{upstream_port}/track.mp3"),
+            headers,
+        )
+        .await;
 
         let local_url = sink.proxy_url_for(false);
         let client = reqwest::Client::new();
