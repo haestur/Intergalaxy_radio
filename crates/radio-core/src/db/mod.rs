@@ -1022,9 +1022,10 @@ impl Database {
             let task_type = SyncTaskType::from_db_str(&row.task_type).ok_or_else(|| {
                 StorageError::InvalidData(format!("unknown sync task_type `{}`", row.task_type))
             })?;
-            let target_provider = ProviderId::from_db_str(&row.target_provider).ok_or_else(|| {
-                StorageError::InvalidData(format!("unknown provider `{}`", row.target_provider))
-            })?;
+            let target_provider =
+                ProviderId::from_db_str(&row.target_provider).ok_or_else(|| {
+                    StorageError::InvalidData(format!("unknown provider `{}`", row.target_provider))
+                })?;
 
             sqlx::query("UPDATE sync_queue SET status = 'processing' WHERE id = ?")
                 .bind(row.id)

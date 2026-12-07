@@ -208,6 +208,3 @@ async fn run_playback_ticker(app: tauri::AppHandle) {
         }
     }
 }
-        tracing::error!("error while running tauri application: {err}");
-    }
-}

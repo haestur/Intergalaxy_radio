@@ -141,7 +141,9 @@ pub async fn link_artist_source(
 ) -> Result<CanonicalArtist, CoreError> {
     let clean_ext = external_id.trim();
     if clean_ext.is_empty() {
-        return Err(CoreError::Validation("artist externalId must not be empty".to_owned()));
+        return Err(CoreError::Validation(
+            "artist externalId must not be empty".to_owned(),
+        ));
     }
 
     let artist = db.get_artist(artist_id).await?;
@@ -259,7 +261,9 @@ async fn run_single_sync_task(
             let _ = db.complete_sync_task(task.id).await;
         }
         Err(ProviderError::AuthExpired { provider }) => {
-            let _ = db.update_account_status(provider, AccountStatus::Expired).await;
+            let _ = db
+                .update_account_status(provider, AccountStatus::Expired)
+                .await;
             let _ = db
                 .reschedule_or_fail_sync_task(
                     task.id,

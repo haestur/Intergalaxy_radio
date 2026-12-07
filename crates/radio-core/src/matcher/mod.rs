@@ -535,8 +535,22 @@ mod tests {
 
     #[test]
     fn deduplicate_tracks_keeps_single_badge_per_provider() {
-        let vk_a = make_track(ProviderId::Vk, "vk-1", None, "Black Dog", "SAMURAI", 264_000);
-        let vk_b = make_track(ProviderId::Vk, "vk-2", None, "Black Dog", "SAMURAI", 264_000);
+        let vk_a = make_track(
+            ProviderId::Vk,
+            "vk-1",
+            None,
+            "Black Dog",
+            "SAMURAI",
+            264_000,
+        );
+        let vk_b = make_track(
+            ProviderId::Vk,
+            "vk-2",
+            None,
+            "Black Dog",
+            "SAMURAI",
+            264_000,
+        );
         let yt = make_track(
             ProviderId::Ytmusic,
             "yt-1",

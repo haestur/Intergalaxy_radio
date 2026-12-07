@@ -523,7 +523,9 @@ fn build_yandex_signed_stream_url(xml: &str) -> Result<String, ProviderError> {
     } else {
         format!("/{path}")
     };
-    Ok(format!("https://{host}/get-mp3/{sign_hex}/{ts}{formatted_path}"))
+    Ok(format!(
+        "https://{host}/get-mp3/{sign_hex}/{ts}{formatted_path}"
+    ))
 }
 
 impl From<YandexTrack> for ExternalTrack {

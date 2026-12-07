@@ -431,7 +431,9 @@ impl VkMusicProvider {
                 ("type", "all"),
             ],
         ];
-        let (tracks, _) = self.post_al_audio_variants(creds, &form_variants, limit, true).await?;
+        let (tracks, _) = self
+            .post_al_audio_variants(creds, &form_variants, limit, true)
+            .await?;
         Ok(tracks)
     }
 
@@ -474,11 +476,7 @@ impl VkMusicProvider {
                 }
             }
             let Ok(resp) = req
-                .form(&[
-                    ("act", "reload_audio"),
-                    ("al", "1"),
-                    ("ids", external_id),
-                ])
+                .form(&[("act", "reload_audio"), ("al", "1"), ("ids", external_id)])
                 .send()
                 .await
             else {
@@ -758,7 +756,11 @@ impl MusicProvider for VkMusicProvider {
             let Ok((tracks, _)) = self.fetch_al_audio_search(&creds, query, 25).await else {
                 return Ok(Vec::new());
             };
-            return Ok(derive_artists_from_tracks(&tracks, Some(query), limit as usize));
+            return Ok(derive_artists_from_tracks(
+                &tracks,
+                Some(query),
+                limit as usize,
+            ));
         }
 
         Ok(Vec::new())

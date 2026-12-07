@@ -451,7 +451,9 @@ impl MusicProvider for YtMusicProvider {
 
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let track_pages = self.browse_pages(&creds, "FEmusic_liked_videos", 25).await?;
+        let track_pages = self
+            .browse_pages(&creds, "FEmusic_liked_videos", 25)
+            .await?;
 
         let mut liked_tracks = Vec::new();
         let mut liked_artists = Vec::new();

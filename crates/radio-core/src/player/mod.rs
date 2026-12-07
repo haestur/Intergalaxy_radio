@@ -201,7 +201,9 @@ impl PlayerController {
         registry: &ProviderRegistry,
     ) -> Result<PlayerStateDto, PlayerError> {
         let Some(idx) = self.state.current_index else {
-            return Err(PlayerError::InvalidQueue("playback queue is empty".to_owned()));
+            return Err(PlayerError::InvalidQueue(
+                "playback queue is empty".to_owned(),
+            ));
         };
         let next_idx = idx + 1;
         if next_idx >= self.state.queue_tracks.len() {
@@ -226,7 +228,9 @@ impl PlayerController {
         registry: &ProviderRegistry,
     ) -> Result<PlayerStateDto, PlayerError> {
         let Some(idx) = self.state.current_index else {
-            return Err(PlayerError::InvalidQueue("playback queue is empty".to_owned()));
+            return Err(PlayerError::InvalidQueue(
+                "playback queue is empty".to_owned(),
+            ));
         };
 
         if self.state.position_ms > 3000 || idx == 0 {
@@ -327,18 +331,20 @@ impl PlayerController {
         registry: &ProviderRegistry,
     ) -> Result<PlayerStateDto, PlayerError> {
         let Some(idx) = self.state.current_index else {
-            return Err(PlayerError::InvalidQueue("no current track index".to_owned()));
+            return Err(PlayerError::InvalidQueue(
+                "no current track index".to_owned(),
+            ));
         };
         let Some(track) = self.state.queue_tracks.get(idx).cloned() else {
-            return Err(PlayerError::InvalidQueue("track index out of bounds".to_owned()));
+            return Err(PlayerError::InvalidQueue(
+                "track index out of bounds".to_owned(),
+            ));
         };
 
         let preferred = self.preferred_overrides.get(&track.id).copied();
         let candidates = ordered_sources(&track, preferred);
         if candidates.is_empty() {
-            return Err(PlayerError::NoPlayableSource {
-                track_id: track.id,
-            });
+            return Err(PlayerError::NoPlayableSource { track_id: track.id });
         }
 
         let mut first_failed: Option<ProviderId> = None;
@@ -348,25 +354,23 @@ impl PlayerController {
                 continue;
             };
 
-            let payload = if let Some(cached) = self
-                .prebuffered
-                .remove(&(track.id.clone(), src.provider))
-            {
-                cached
-            } else {
-                match adapter.get_stream(&src.external_id).await {
-                    Ok(p) => p,
-                    Err(err) => {
-                        warn!(
-                            provider = %src.provider,
-                            error = %err,
-                            "stream resolution failed, trying fallback source"
-                        );
-                        first_failed.get_or_insert(src.provider);
-                        continue;
+            let payload =
+                if let Some(cached) = self.prebuffered.remove(&(track.id.clone(), src.provider)) {
+                    cached
+                } else {
+                    match adapter.get_stream(&src.external_id).await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            warn!(
+                                provider = %src.provider,
+                                error = %err,
+                                "stream resolution failed, trying fallback source"
+                            );
+                            first_failed.get_or_insert(src.provider);
+                            continue;
+                        }
                     }
-                }
-            };
+                };
 
             match payload {
                 StreamPayload::DirectUrl { .. } => {
@@ -431,9 +435,7 @@ impl PlayerController {
         self.state.active_provider = None;
         self.state.active_stream_url = None;
         self.state.web_playback = None;
-        Err(PlayerError::NoPlayableSource {
-            track_id: track.id,
-        })
+        Err(PlayerError::NoPlayableSource { track_id: track.id })
     }
 }
 
