@@ -9,6 +9,7 @@ import {
   reorderPlaylistItem,
   selectPlaylist,
 } from "../stores/libraryStore";
+import { playerState, playTracks, selectTrackSource } from "../stores/playerStore";
 
 export const PlaylistsPage: Component = () => {
   const [title, setTitle] = createSignal("");
@@ -198,15 +199,34 @@ export const PlaylistsPage: Component = () => {
                   Порядок воспроизведения и доступные источники для фоллбэка
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  void handleExport(active().id);
-                }}
-                class="min-h-10 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-              >
-                Экспорт JSON
-              </button>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={libraryState.playlistItems.length === 0}
+                  onClick={() => {
+                    const items = libraryState.playlistItems;
+                    const first = items[0];
+                    if (!first) return;
+                    void playTracks(
+                      items.map((item) => item.track),
+                      0,
+                      first.preferredProvider,
+                    );
+                  }}
+                  class="min-h-10 rounded-lg bg-accent-primary px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-40"
+                >
+                  Играть плейлист
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleExport(active().id);
+                  }}
+                  class="min-h-10 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                >
+                  Экспорт JSON
+                </button>
+              </div>
             </div>
 
             <Show when={exportedJson()}>
@@ -250,14 +270,31 @@ export const PlaylistsPage: Component = () => {
                         <span class="w-6 shrink-0 font-mono text-xs text-text-secondary">
                           {index() + 1}.
                         </span>
-                        <div class="min-w-0">
-                          <div class="truncate text-sm font-medium text-text-primary">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const items = libraryState.playlistItems;
+                            void playTracks(
+                              items.map((entry) => entry.track),
+                              index(),
+                              item.preferredProvider,
+                            );
+                          }}
+                          class="min-w-0 flex-1 text-left"
+                        >
+                          <div
+                            class={`truncate text-sm font-medium ${
+                              playerState.currentTrack?.id === item.track.id
+                                ? "text-accent-sky"
+                                : "text-text-primary hover:text-accent-sky"
+                            }`}
+                          >
                             {item.track.title}
                           </div>
                           <div class="truncate text-xs text-text-secondary">
                             {item.track.artistNames}
                           </div>
-                        </div>
+                        </button>
                       </div>
 
                       <div class="flex flex-wrap items-center gap-1.5">
@@ -266,7 +303,23 @@ export const PlaylistsPage: Component = () => {
                             <ProviderBadge
                               provider={src.provider}
                               available={src.isAvailable}
-                              active={src.provider === item.preferredProvider}
+                              active={
+                                playerState.currentTrack?.id === item.track.id
+                                  ? playerState.activeProvider === src.provider
+                                  : src.provider === item.preferredProvider
+                              }
+                              onSelect={(provider) => {
+                                if (playerState.currentTrack?.id === item.track.id) {
+                                  void selectTrackSource(item.track.id, provider);
+                                } else {
+                                  const items = libraryState.playlistItems;
+                                  void playTracks(
+                                    items.map((entry) => entry.track),
+                                    index(),
+                                    provider,
+                                  );
+                                }
+                              }}
                             />
                           )}
                         </For>

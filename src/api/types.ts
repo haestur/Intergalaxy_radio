@@ -139,15 +139,24 @@ export interface SearchResultDto {
   providerDiagnostics?: ProviderSearchDiagnostic[];
 }
 
+export interface WebPlaybackInfo {
+  provider: ProviderId;
+  externalId: string;
+  accessToken: string;
+}
+
 export interface PlayerStateDto {
   status: PlaybackStatus;
   currentTrack: CanonicalTrack | null;
   activeProvider: ProviderId | null;
   queueTrackIds: string[];
+  queueTracks?: CanonicalTrack[];
   currentIndex: number | null;
   positionMs: number;
   volume: number;
   fallbackNotice: string | null;
+  activeStreamUrl?: string | null;
+  webPlayback?: WebPlaybackInfo | null;
 }
 
 export interface AppError {

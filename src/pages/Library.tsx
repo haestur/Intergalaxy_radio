@@ -7,7 +7,7 @@ import {
   syncLibrary,
   toggleTrackLike,
 } from "../stores/libraryStore";
-import { playerState } from "../stores/playerStore";
+import { playerState, playTracks, selectTrackSource } from "../stores/playerStore";
 
 const PROVIDER_ORDER: ReadonlyArray<ProviderId> = [
   "yandex",
@@ -130,7 +130,19 @@ export const LibraryPage: Component = () => {
         activeTrackId={playerState.currentTrack?.id ?? null}
         activeProvider={playerState.activeProvider}
         playlists={libraryState.playlists}
-        onPlayTrack={() => {}}
+        onPlayTrack={(track) => {
+          const tracks = filteredTracks();
+          const index = tracks.findIndex((item) => item.id === track.id);
+          const pref = selectedProvider();
+          void playTracks(
+            tracks,
+            index >= 0 ? index : 0,
+            pref === "all" ? null : pref,
+          );
+        }}
+        onSelectSource={(trackId, provider) => {
+          void selectTrackSource(trackId, provider);
+        }}
         onToggleLike={(track) => {
           void toggleTrackLike(track.id, !track.isLiked);
         }}

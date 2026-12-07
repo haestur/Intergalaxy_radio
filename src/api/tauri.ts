@@ -200,13 +200,78 @@ export const tauriApi = {
         currentTrack: null,
         activeProvider: null,
         queueTrackIds: [],
+        queueTracks: [],
         currentIndex: null,
         positionMs: 0,
         volume: 1,
         fallbackNotice: null,
+        activeStreamUrl: null,
+        webPlayback: null,
       };
     }
     return invoke<PlayerStateDto>("player_get_state");
+  },
+
+  async playQueue(
+    trackIds: string[],
+    startIndex: number,
+    preferredProvider: ProviderId | null = null,
+  ): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_play_queue", {
+      trackIds,
+      startIndex,
+      preferredProvider,
+    });
+  },
+
+  async playTracks(
+    tracks: CanonicalTrack[],
+    startIndex: number,
+    preferredProvider: ProviderId | null = null,
+  ): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_play_tracks", {
+      tracks,
+      startIndex,
+      preferredProvider,
+    });
+  },
+
+  async selectPlayerSource(
+    trackId: string,
+    provider: ProviderId,
+  ): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_select_source", {
+      trackId,
+      provider,
+    });
+  },
+
+  async togglePlayerPause(): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_toggle_pause");
+  },
+
+  async nextPlayerTrack(): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_next");
+  },
+
+  async previousPlayerTrack(): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_previous");
+  },
+
+  async seekPlayer(positionMs: number): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_seek", {
+      positionMs: Math.max(0, Math.round(positionMs)),
+    });
+  },
+
+  async reportPlayerProgress(
+    positionMs: number,
+    finished: boolean,
+  ): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_report_progress", {
+      positionMs: Math.max(0, Math.round(positionMs)),
+      finished,
+    });
   },
 
   async setPlayerVolume(volume: number): Promise<PlayerStateDto> {

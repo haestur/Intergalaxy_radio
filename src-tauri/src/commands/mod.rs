@@ -5,9 +5,9 @@ use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
 use radio_core::error::{CoreError, ProviderError};
 use radio_core::models::{
-    AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, ExternalArtist, PlayerStateDto,
-    PlaylistDto, PlaylistItemDto, ProviderDiagnosticReport, ProviderId, SearchResultDto,
-    SyncQueueProgressEvent, TrackCandidateDto,
+    AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, ExternalArtist, PlaybackStatus,
+    PlayerStateDto, PlaylistDto, PlaylistItemDto, ProviderDiagnosticReport, ProviderId,
+    SearchResultDto, SyncQueueProgressEvent, TrackCandidateDto,
 };
 use radio_core::player::PlayerController;
 use radio_core::providers::{
@@ -24,8 +24,10 @@ use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::audio::HybridAudioSink;
 use crate::auth_browser::start_browser_auth;
 use crate::error::AppError;
+use crate::os_media::OsMediaBridge;
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
@@ -33,6 +35,15 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     pub providers: ProviderRegistry,
     pub player: Mutex<PlayerController>,
+    pub audio_sink: Arc<HybridAudioSink>,
+    pub os_media: Arc<OsMediaBridge>,
+    pub last_prebuffer_track: Mutex<Option<String>>,
+}
+
+/// Syncs OS media controls and broadcasts `player://state-changed` to the frontend.
+pub fn emit_player_state(app: &tauri::AppHandle, os_media: &OsMediaBridge, dto: &PlayerStateDto) {
+    os_media.sync_state(dto);
+    let _ = app.emit("player://state-changed", dto);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,7 +417,158 @@ pub async fn player_get_state(
 }
 
 #[tauri::command]
+pub async fn player_play_queue(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    track_ids: Vec<String>,
+    start_index: usize,
+    preferred_provider: Option<ProviderId>,
+) -> Result<PlayerStateDto, AppError> {
+    if track_ids.is_empty() {
+        return Err(AppError::new(
+            "VALIDATION_ERROR",
+            "track_ids cannot be empty",
+            None,
+        ));
+    }
+    let tracks = state.db.get_tracks_by_ids(&track_ids).await?;
+    if tracks.is_empty() {
+        return Err(AppError::new(
+            "NOT_FOUND",
+            "requested tracks not found in library",
+            None,
+        ));
+    }
+
+    let mut guard = state.player.lock().await;
+    let dto = guard
+        .play_tracks(
+            &*state.audio_sink,
+            &state.providers,
+            tracks,
+            start_index,
+            preferred_provider,
+        )
+        .await?;
+    *state.last_prebuffer_track.lock().await = None;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn player_play_tracks(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    tracks: Vec<CanonicalTrack>,
+    start_index: usize,
+    preferred_provider: Option<ProviderId>,
+) -> Result<PlayerStateDto, AppError> {
+    if tracks.is_empty() {
+        return Err(AppError::new(
+            "VALIDATION_ERROR",
+            "tracks cannot be empty",
+            None,
+        ));
+    }
+
+    let mut guard = state.player.lock().await;
+    let dto = guard
+        .play_tracks(
+            &*state.audio_sink,
+            &state.providers,
+            tracks,
+            start_index,
+            preferred_provider,
+        )
+        .await?;
+    *state.last_prebuffer_track.lock().await = None;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn player_select_source(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    track_id: String,
+    provider: ProviderId,
+) -> Result<PlayerStateDto, AppError> {
+    let mut guard = state.player.lock().await;
+    let dto = guard
+        .select_source(&*state.audio_sink, &state.providers, &track_id, provider)
+        .await?;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn player_toggle_pause(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<PlayerStateDto, AppError> {
+    let mut guard = state.player.lock().await;
+    let dto = guard.toggle_pause(&*state.audio_sink).await?;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn player_next(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<PlayerStateDto, AppError> {
+    let mut guard = state.player.lock().await;
+    let dto = guard.next(&*state.audio_sink, &state.providers).await?;
+    *state.last_prebuffer_track.lock().await = None;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+/// Attempts pre-buffering the next track at most once per active track ID.
+pub async fn maybe_prebuffer_next(state: &AppState, guard: &mut PlayerController) {
+    if !guard.should_prebuffer() {
+        return;
+    }
+    let Some(track_id) = guard.state().current_track.map(|t| t.id) else {
+        return;
+    };
+    {
+        let mut last = state.last_prebuffer_track.lock().await;
+        if last.as_deref() == Some(track_id.as_str()) {
+            return;
+        }
+        *last = Some(track_id);
+    }
+    let _ = guard.prebuffer_next(&state.providers).await;
+}
+
+#[tauri::command]
+pub async fn player_previous(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<PlayerStateDto, AppError> {
+    let mut guard = state.player.lock().await;
+    let dto = guard.previous(&*state.audio_sink, &state.providers).await?;
+    *state.last_prebuffer_track.lock().await = None;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn player_seek(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    position_ms: u64,
+) -> Result<PlayerStateDto, AppError> {
+    let mut guard = state.player.lock().await;
+    let dto = guard.seek(&*state.audio_sink, position_ms).await?;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
 pub async fn player_set_volume(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     volume: f32,
 ) -> Result<PlayerStateDto, AppError> {
@@ -419,5 +581,29 @@ pub async fn player_set_volume(
     }
 
     let mut guard = state.player.lock().await;
-    Ok(guard.set_volume(volume))
+    let dto = guard.set_volume_with_sink(&*state.audio_sink, volume).await?;
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(dto)
+}
+
+#[tauri::command]
+pub async fn player_report_progress(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    position_ms: u64,
+    finished: bool,
+) -> Result<PlayerStateDto, AppError> {
+    let mut guard = state.player.lock().await;
+    if finished && guard.state().status != PlaybackStatus::Stopped {
+        let dto = guard.next(&*state.audio_sink, &state.providers).await?;
+        *state.last_prebuffer_track.lock().await = None;
+        emit_player_state(&app, &state.os_media, &dto);
+        return Ok(dto);
+    }
+
+    guard.update_position(position_ms);
+    maybe_prebuffer_next(&state, &mut guard).await;
+    let dto = guard.state();
+    state.os_media.sync_state(&dto);
+    Ok(dto)
 }

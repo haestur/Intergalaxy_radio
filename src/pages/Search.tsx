@@ -8,7 +8,7 @@ import {
   runSearch,
   toggleTrackLike,
 } from "../stores/libraryStore";
-import { playerState } from "../stores/playerStore";
+import { playerState, playTracks, selectTrackSource } from "../stores/playerStore";
 
 export const SearchPage: Component = () => {
   const [query, setQuery] = createSignal("");
@@ -146,7 +146,14 @@ export const SearchPage: Component = () => {
             activeTrackId={playerState.currentTrack?.id ?? null}
             activeProvider={playerState.activeProvider}
             playlists={libraryState.playlists}
-            onPlayTrack={() => {}}
+            onPlayTrack={(track) => {
+              const tracks = libraryState.searchResult.onlineTracks;
+              const index = tracks.findIndex((item) => item.id === track.id);
+              void playTracks(tracks, index >= 0 ? index : 0, null);
+            }}
+            onSelectSource={(trackId, provider) => {
+              void selectTrackSource(trackId, provider);
+            }}
             onAddToPlaylist={(playlistId, track) => {
               void handleAddToPlaylist(playlistId, track.title, track);
             }}
@@ -163,7 +170,14 @@ export const SearchPage: Component = () => {
           activeTrackId={playerState.currentTrack?.id ?? null}
           activeProvider={playerState.activeProvider}
           playlists={libraryState.playlists}
-          onPlayTrack={() => {}}
+          onPlayTrack={(track) => {
+            const tracks = libraryState.searchResult.localTracks;
+            const index = tracks.findIndex((item) => item.id === track.id);
+            void playTracks(tracks, index >= 0 ? index : 0, null);
+          }}
+          onSelectSource={(trackId, provider) => {
+            void selectTrackSource(trackId, provider);
+          }}
           onToggleLike={(track) => {
             void toggleTrackLike(track.id, !track.isLiked);
           }}

@@ -1104,6 +1104,32 @@ impl Database {
         })
     }
 
+    /// Fetches canonical tracks by IDs in the exact caller-supplied order.
+    pub async fn get_tracks_by_ids(
+        &self,
+        track_ids: &[String],
+    ) -> Result<Vec<CanonicalTrack>, StorageError> {
+        if track_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<TrackRow> = sqlx::query_as(
+            "SELECT id, isrc, title, artist_names, duration_ms, cover_url, is_liked FROM tracks",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let hydrated: HashMap<String, CanonicalTrack> = self
+            .hydrate_tracks(rows)
+            .await?
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+
+        Ok(track_ids
+            .iter()
+            .filter_map(|id| hydrated.get(id).cloned())
+            .collect())
+    }
+
     async fn hydrate_tracks(
         &self,
         rows: Vec<TrackRow>,

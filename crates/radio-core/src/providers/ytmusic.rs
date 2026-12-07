@@ -314,51 +314,100 @@ impl MusicProvider for YtMusicProvider {
     async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
         let url = self.innertube_url("youtubei/v1/player")?;
-        let body = json!({
-            "context": Self::innertube_context(),
-            "videoId": external_id
-        });
-        let resp = Self::apply_auth(self.client.post(url), &creds)?
-            .json(&body)
-            .send()
-            .await?;
-        let player: YtmPlayerResponse = decode_json(ProviderId::Ytmusic, resp).await?;
 
-        let formats = player
-            .streaming_data
-            .map(|s| s.adaptive_formats)
-            .unwrap_or_default();
-
-        let selected = formats
-            .into_iter()
-            .filter(|f| {
-                f.url.is_some()
-                    && (f.itag == 251 || f.itag == 140 || f.mime_type.starts_with("audio/"))
-            })
-            .max_by_key(|f| f.bitrate.unwrap_or(0))
-            .ok_or_else(|| ProviderError::StreamUnavailable {
-                provider: ProviderId::Ytmusic,
-                reason: "no direct adaptive audio stream in player response".to_owned(),
-            })?;
-
-        let stream_url = selected
-            .url
-            .ok_or_else(|| ProviderError::StreamUnavailable {
-                provider: ProviderId::Ytmusic,
-                reason: "stream URL missing".to_owned(),
-            })?;
-
-        let format = if selected.itag == 251 || selected.mime_type.contains("opus") {
-            "opus"
+        let contexts: Vec<Value> = if self.api_base == DEFAULT_API_BASE {
+            vec![
+                json!({
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "19.29.1",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iOS",
+                        "osVersion": "17.5.1.21F90",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }),
+                json!({
+                    "client": {
+                        "clientName": "ANDROID_MUSIC",
+                        "clientVersion": "7.29.52",
+                        "androidSdkVersion": 34,
+                        "osName": "Android",
+                        "osVersion": "14",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }),
+                Self::innertube_context(),
+            ]
         } else {
-            "aac"
+            vec![Self::innertube_context()]
         };
 
-        Ok(StreamPayload::DirectUrl {
-            url: stream_url,
-            format: format.to_owned(),
-            bitrate_kbps: selected.bitrate.unwrap_or(128_000) / 1000,
-            headers: creds.headers,
+        for ctx in contexts {
+            let body = json!({
+                "context": ctx,
+                "videoId": external_id
+            });
+            let Ok(resp) = Self::apply_auth(self.client.post(url.clone()), &creds)?
+                .json(&body)
+                .send()
+                .await
+            else {
+                continue;
+            };
+            let Ok(player) = decode_json::<YtmPlayerResponse>(ProviderId::Ytmusic, resp).await
+            else {
+                continue;
+            };
+
+            let Some(streaming) = player.streaming_data else {
+                continue;
+            };
+
+            let selected = streaming
+                .adaptive_formats
+                .into_iter()
+                .filter(|f| {
+                    f.url.is_some()
+                        && (f.itag == 251 || f.itag == 140 || f.mime_type.starts_with("audio/"))
+                })
+                .max_by_key(|f| f.bitrate.unwrap_or(0));
+
+            if let Some(fmt) = selected {
+                if let Some(stream_url) = fmt.url {
+                    let codec = if fmt.itag == 251 || fmt.mime_type.contains("opus") {
+                        "opus"
+                    } else {
+                        "aac"
+                    };
+                    let mut headers = HashMap::new();
+                    headers.insert("User-Agent".to_owned(), BROWSER_UA.to_owned());
+                    return Ok(StreamPayload::DirectUrl {
+                        url: stream_url,
+                        format: codec.to_owned(),
+                        bitrate_kbps: fmt.bitrate.unwrap_or(128_000) / 1000,
+                        headers,
+                    });
+                }
+            }
+
+            if let Some(hls_url) = streaming.hls_manifest_url.filter(|u| !u.trim().is_empty()) {
+                let mut headers = HashMap::new();
+                headers.insert("User-Agent".to_owned(), BROWSER_UA.to_owned());
+                return Ok(StreamPayload::DirectUrl {
+                    url: hls_url,
+                    format: "hls".to_owned(),
+                    bitrate_kbps: 128,
+                    headers,
+                });
+            }
+        }
+
+        Err(ProviderError::StreamUnavailable {
+            provider: ProviderId::Ytmusic,
+            reason: "no direct adaptive audio stream in player response".to_owned(),
         })
     }
 
@@ -792,6 +841,7 @@ struct YtmPlayerResponse {
 struct YtmStreamingData {
     #[serde(default)]
     adaptive_formats: Vec<YtmAdaptiveFormat>,
+    hls_manifest_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

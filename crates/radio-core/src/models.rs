@@ -582,6 +582,28 @@ pub enum PlaybackStatus {
     Paused,
 }
 
+/// DRM WebView playback instruction for Spotify Web Playback SDK and Apple MusicKit JS.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPlaybackInfo {
+    /// DRM streaming provider (`spotify` or `apple`).
+    pub provider: ProviderId,
+    /// Provider-specific track ID to load in the WebView SDK.
+    pub external_id: String,
+    /// Ephemeral playback token passed directly to the official WebView SDK.
+    pub access_token: String,
+}
+
+impl fmt::Debug for WebPlaybackInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebPlaybackInfo")
+            .field("provider", &self.provider)
+            .field("external_id", &self.external_id)
+            .field("access_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Unified player state broadcast to the UI via `player://state-changed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -594,6 +616,9 @@ pub struct PlayerStateDto {
     pub active_provider: Option<ProviderId>,
     /// Ordered list of track IDs in the active queue.
     pub queue_track_ids: Vec<String>,
+    /// Ordered canonical tracks currently in the queue.
+    #[serde(default)]
+    pub queue_tracks: Vec<CanonicalTrack>,
     /// Index of the current track in `queue_track_ids`.
     pub current_index: Option<usize>,
     /// Playback position in milliseconds.
@@ -602,6 +627,12 @@ pub struct PlayerStateDto {
     pub volume: f32,
     /// Optional notice when fallback switched to another provider.
     pub fallback_notice: Option<String>,
+    /// Local loopback proxy URL when audio is rendered by the WebView audio element.
+    #[serde(default)]
+    pub active_stream_url: Option<String>,
+    /// Optional WebView DRM playback payload for Spotify or Apple Music.
+    #[serde(default)]
+    pub web_playback: Option<WebPlaybackInfo>,
 }
 
 impl Default for PlayerStateDto {
@@ -611,10 +642,13 @@ impl Default for PlayerStateDto {
             current_track: None,
             active_provider: None,
             queue_track_ids: Vec::new(),
+            queue_tracks: Vec::new(),
             current_index: None,
             position_ms: 0,
             volume: 1.0,
             fallback_notice: None,
+            active_stream_url: None,
+            web_playback: None,
         }
     }
 }

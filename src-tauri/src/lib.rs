@@ -1,3 +1,4 @@
+mod audio;
 mod auth_browser;
 mod commands;
 mod error;
@@ -5,16 +6,21 @@ mod os_media;
 mod secrets;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
+use radio_core::models::PlaybackStatus;
 use radio_core::player::PlayerController;
 use radio_core::providers::ProviderRegistry;
 use tauri::Manager;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
-use crate::commands::AppState;
+use crate::audio::HybridAudioSink;
+use crate::commands::{emit_player_state, maybe_prebuffer_next, AppState};
+use crate::os_media::{OsMediaAction, OsMediaBridge};
 use crate::secrets::PlatformSecretStore;
 
 /// Initializes tracing, SQLite storage, platform secret store, and starts Tauri.
@@ -36,12 +42,30 @@ pub fn run() {
             let providers = ProviderRegistry::with_default_providers(Arc::clone(&secrets))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
+            let audio_sink = Arc::new(
+                tauri::async_runtime::block_on(HybridAudioSink::new())
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?,
+            );
+
+            let (media_tx, media_rx) = mpsc::unbounded_channel();
+            let main_win = app.webview_windows().into_values().next();
+            let os_media = Arc::new(OsMediaBridge::new(main_win.as_ref(), media_tx));
+
             app.manage(AppState {
                 db,
                 secrets,
                 providers,
                 player: Mutex::new(PlayerController::new()),
+                audio_sink,
+                os_media,
+                last_prebuffer_track: Mutex::new(None),
             });
+
+            let handle_for_media = app.handle().clone();
+            tauri::async_runtime::spawn(run_os_media_loop(handle_for_media, media_rx));
+
+            let handle_for_ticker = app.handle().clone();
+            tauri::async_runtime::spawn(run_playback_ticker(handle_for_ticker));
 
             Ok(())
         })
@@ -69,10 +93,121 @@ pub fn run() {
             commands::playlist_export_json,
             commands::playlist_import_json,
             commands::player_get_state,
+            commands::player_play_queue,
+            commands::player_play_tracks,
+            commands::player_select_source,
+            commands::player_toggle_pause,
+            commands::player_next,
+            commands::player_previous,
+            commands::player_seek,
             commands::player_set_volume,
+            commands::player_report_progress,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
+        tracing::error!("tauri runtime failed: {err}");
+    }
+}
+
+async fn run_os_media_loop(
+    app: tauri::AppHandle,
+    mut rx: mpsc::UnboundedReceiver<OsMediaAction>,
+) {
+    while let Some(action) = rx.recv().await {
+        let state = app.state::<AppState>();
+        let mut guard = state.player.lock().await;
+        let current_status = guard.state().status;
+        let res = match action {
+            OsMediaAction::Play => {
+                if current_status == PlaybackStatus::Paused {
+                    guard.toggle_pause(&*state.audio_sink).await
+                } else {
+                    Ok(guard.state())
+                }
+            }
+            OsMediaAction::Pause => {
+                if matches!(
+                    current_status,
+                    PlaybackStatus::Playing | PlaybackStatus::Buffering
+                ) {
+                    guard.toggle_pause(&*state.audio_sink).await
+                } else {
+                    Ok(guard.state())
+                }
+            }
+            OsMediaAction::Toggle => guard.toggle_pause(&*state.audio_sink).await,
+            OsMediaAction::Next => {
+                *state.last_prebuffer_track.lock().await = None;
+                guard.next(&*state.audio_sink, &state.providers).await
+            }
+            OsMediaAction::Previous => {
+                *state.last_prebuffer_track.lock().await = None;
+                guard.previous(&*state.audio_sink, &state.providers).await
+            }
+            OsMediaAction::SeekTo(ms) => guard.seek(&*state.audio_sink, ms).await,
+            OsMediaAction::Stop => {
+                let _ = radio_core::player::AudioSink::stop(&*state.audio_sink).await;
+                if matches!(
+                    current_status,
+                    PlaybackStatus::Playing | PlaybackStatus::Buffering
+                ) {
+                    guard.toggle_pause(&*state.audio_sink).await
+                } else {
+                    Ok(guard.state())
+                }
+            }
+        };
+        match res {
+            Ok(dto) => emit_player_state(&app, &state.os_media, &dto),
+            Err(err) => warn!("OS media action failed: {err}"),
+        }
+    }
+}
+
+async fn run_playback_ticker(app: tauri::AppHandle) {
+    let mut interval = tokio::time::interval(Duration::from_millis(500));
+    let mut last_emitted_pos: Option<u64> = None;
+
+    loop {
+        interval.tick().await;
+        let state = app.state::<AppState>();
+        let Ok(mut guard) = state.player.try_lock() else {
+            continue;
+        };
+
+        if state.audio_sink.is_finished().await {
+            last_emitted_pos = None;
+            *state.last_prebuffer_track.lock().await = None;
+            match guard.next(&*state.audio_sink, &state.providers).await {
+                Ok(dto) => emit_player_state(&app, &state.os_media, &dto),
+                Err(err) => {
+                    warn!("auto-advance after track end failed: {err}");
+                    let dto = guard.state();
+                    emit_player_state(&app, &state.os_media, &dto);
+                }
+            }
+            continue;
+        }
+
+        if guard.state().status != PlaybackStatus::Playing {
+            continue;
+        }
+
+        if let Some(pos) = state.audio_sink.position_ms().await {
+            guard.update_position(pos);
+            maybe_prebuffer_next(&state, &mut guard).await;
+            let should_emit = match last_emitted_pos {
+                None => true,
+                Some(prev) => pos.abs_diff(prev) >= 900,
+            };
+            if should_emit {
+                last_emitted_pos = Some(pos);
+                let dto = guard.state();
+                emit_player_state(&app, &state.os_media, &dto);
+            }
+        }
+    }
+}
         tracing::error!("error while running tauri application: {err}");
     }
 }

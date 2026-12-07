@@ -9,6 +9,7 @@ import {
 } from "solid-js";
 import { tauriApi } from "./api/tauri";
 import { PlayerBar } from "./components/PlayerBar";
+import { ProviderBadge } from "./components/ProviderBadge";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { ArtistsPage } from "./pages/Artists";
 import { ConnectionsPage } from "./pages/Connections";
@@ -29,8 +30,14 @@ import {
 } from "./stores/libraryStore";
 import {
   applyPlayerEvent,
+  nextTrack,
+  playbackError,
   playerState,
+  playTracks,
+  previousTrack,
   refreshPlayerState,
+  seekTo,
+  togglePause,
   updateVolume,
 } from "./stores/playerStore";
 
@@ -122,17 +129,89 @@ export const App: Component = () => {
         </main>
 
         <aside class="hidden xl:flex xl:w-72 xl:shrink-0 xl:flex-col border-l border-border-subtle bg-bg-surface p-4">
-          <h2 class="text-xs font-medium uppercase tracking-wider text-text-secondary">
-            Очередь воспроизведения
-          </h2>
-          <p class="mt-3 text-xs text-text-secondary">
-            Выберите трек или плейлист, чтобы сформировать единую межсервисную очередь.
-          </p>
+          <div class="flex items-center justify-between">
+            <h2 class="text-xs font-medium uppercase tracking-wider text-text-secondary">
+              Очередь воспроизведения
+            </h2>
+            <span class="font-mono text-[11px] text-text-secondary">
+              {playerState.queueTracks?.length ?? 0}
+            </span>
+          </div>
+          <div class="mt-3 flex-1 space-y-1.5 overflow-y-auto">
+            <For
+              each={playerState.queueTracks ?? []}
+              fallback={
+                <p class="text-xs text-text-secondary">
+                  Выберите трек или плейлист, чтобы сформировать единую межсервисную очередь.
+                </p>
+              }
+            >
+              {(track, index) => {
+                const isCurrent = () => playerState.currentIndex === index();
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void playTracks(
+                        playerState.queueTracks ?? [],
+                        index(),
+                        null,
+                      );
+                    }}
+                    class={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                      isCurrent()
+                        ? "border-accent-sky/50 bg-accent-sky/10"
+                        : "border-border-subtle bg-bg-base hover:bg-bg-hover"
+                    }`}
+                  >
+                    <div
+                      class={`truncate text-xs font-medium ${
+                        isCurrent() ? "text-accent-sky" : "text-text-primary"
+                      }`}
+                    >
+                      {track.title}
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="truncate text-[11px] text-text-secondary">
+                        {track.artistNames}
+                      </span>
+                      <div class="flex shrink-0 gap-1">
+                        <For each={track.sources}>
+                          {(src) => (
+                            <ProviderBadge
+                              provider={src.provider}
+                              active={
+                                isCurrent() &&
+                                playerState.activeProvider === src.provider
+                              }
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </div>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
         </aside>
       </div>
 
       <PlayerBar
         state={playerState}
+        error={playbackError()}
+        onTogglePause={() => {
+          void togglePause();
+        }}
+        onPrevious={() => {
+          void previousTrack();
+        }}
+        onNext={() => {
+          void nextTrack();
+        }}
+        onSeek={(ms) => {
+          void seekTo(ms);
+        }}
         onVolumeChange={(v) => {
           void updateVolume(v);
         }}

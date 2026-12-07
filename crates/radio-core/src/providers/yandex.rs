@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use md5::{Digest, Md5};
 use reqwest::Client;
 use serde::Deserialize;
 use tracing::info;
@@ -232,7 +233,27 @@ impl MusicProvider for YandexMusicProvider {
                 reason: "no download-info variants returned".to_owned(),
             })?;
 
-        let stream_url = best.direct_url.unwrap_or(best.download_info_url);
+        let stream_url = match best.direct_url {
+            Some(url) if !url.trim().is_empty() => url,
+            _ => {
+                let xml_resp = self
+                    .client
+                    .get(&best.download_info_url)
+                    .header("Authorization", Self::auth_header(token))
+                    .send()
+                    .await?;
+                let xml_body = ensure_success(ProviderId::Yandex, xml_resp)
+                    .await?
+                    .text()
+                    .await
+                    .map_err(|err| ProviderError::InvalidResponse {
+                        provider: ProviderId::Yandex,
+                        details: format!("failed to read download-info XML: {err}"),
+                    })?;
+                build_yandex_signed_stream_url(&xml_body)?
+            }
+        };
+
         Ok(StreamPayload::DirectUrl {
             url: stream_url,
             format: best.codec,
@@ -462,6 +483,49 @@ fn json_id_to_string(val: serde_json::Value) -> String {
     }
 }
 
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml.get(start..)?.find(&close)? + start;
+    let val = xml.get(start..end)?.trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn build_yandex_signed_stream_url(xml: &str) -> Result<String, ProviderError> {
+    let host = extract_xml_tag(xml, "host").ok_or_else(|| ProviderError::InvalidResponse {
+        provider: ProviderId::Yandex,
+        details: "download-info XML missing <host>".to_owned(),
+    })?;
+    let path = extract_xml_tag(xml, "path").ok_or_else(|| ProviderError::InvalidResponse {
+        provider: ProviderId::Yandex,
+        details: "download-info XML missing <path>".to_owned(),
+    })?;
+    let ts = extract_xml_tag(xml, "ts").ok_or_else(|| ProviderError::InvalidResponse {
+        provider: ProviderId::Yandex,
+        details: "download-info XML missing <ts>".to_owned(),
+    })?;
+    let s = extract_xml_tag(xml, "s").ok_or_else(|| ProviderError::InvalidResponse {
+        provider: ProviderId::Yandex,
+        details: "download-info XML missing <s>".to_owned(),
+    })?;
+
+    let clean_path = path.strip_prefix('/').unwrap_or(path);
+    let sign_input = format!("XGRlBW9FXlekgbPrRHuSiA{clean_path}{s}");
+    let digest = Md5::digest(sign_input.as_bytes());
+    let sign_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let formatted_path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    Ok(format!("https://{host}/get-mp3/{sign_hex}/{ts}{formatted_path}"))
+}
+
 impl From<YandexTrack> for ExternalTrack {
     fn from(item: YandexTrack) -> Self {
         let artist_names = item
@@ -499,5 +563,26 @@ impl From<YandexArtist> for ExternalArtist {
             avatar_url,
             sample_titles: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_yandex_download_info_xml_and_signs_url() {
+        let xml = concat!(
+            "<download-info>",
+            "<host>s100vla.storage.yandex.net</host>",
+            "<path>/rmusic/U2FsdGVk/track.mp3</path>",
+            "<ts>0006123456</ts>",
+            "<s >abc123</s>",
+            "</download-info>",
+        )
+        .replace("<s >", "<s>");
+        let url = build_yandex_signed_stream_url(&xml).expect("signed url");
+        assert!(url.starts_with("https://s100vla.storage.yandex.net/get-mp3/"));
+        assert!(url.ends_with("/0006123456/rmusic/U2FsdGVk/track.mp3"));
     }
 }
