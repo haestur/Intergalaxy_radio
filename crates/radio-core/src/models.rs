@@ -125,9 +125,10 @@ pub struct AccountDto {
 ///
 /// Implements a redacted [`fmt::Debug`] so tokens and cookies never appear in logs.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AuthPayload {
     /// OAuth 2.0 authorization code + PKCE verifier.
+    #[serde(rename = "oauthCode")]
     OAuthCode {
         /// Authorization code returned by OAuth callback.
         code: String,
@@ -177,7 +178,7 @@ impl fmt::Debug for AuthPayload {
 ///
 /// Implements a redacted [`fmt::Debug`] so access tokens and auth headers are masked.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum StreamPayload {
     /// Direct audio URL decoded natively by `symphonia` + `rodio`.
     DirectUrl {
@@ -491,4 +492,33 @@ pub struct UserLibrarySnapshot {
     pub liked_tracks: Vec<ExternalTrack>,
     /// Followed/liked artists from the provider.
     pub liked_artists: Vec<ExternalArtist>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_and_stream_payloads_serialize_in_camel_case() {
+        let raw = r#"{"kind":"token","accessToken":"abc","refreshToken":"def"}"#;
+        let parsed: AuthPayload = serde_json::from_str(raw).expect("parse token auth");
+        assert!(matches!(parsed, AuthPayload::Token { .. }));
+
+        let oauth_raw = concat!(
+            r#"{"kind":"oauthCode","code":"c1","#,
+            r#""codeVerifier":"v1","redirectUri":"http://localhost"}"#
+        );
+        let parsed_oauth: AuthPayload = serde_json::from_str(oauth_raw).expect("parse oauth auth");
+        assert!(matches!(parsed_oauth, AuthPayload::OAuthCode { .. }));
+
+        let stream = StreamPayload::WebPlayback {
+            provider: ProviderId::Spotify,
+            external_id: "track-1".to_owned(),
+            access_token: "tok".to_owned(),
+        };
+        let json = serde_json::to_string(&stream).expect("serialize stream");
+        assert!(json.contains("\"type\":\"webPlayback\""));
+        assert!(json.contains("\"externalId\":\"track-1\""));
+        assert!(json.contains("\"accessToken\":\"tok\""));
+    }
 }

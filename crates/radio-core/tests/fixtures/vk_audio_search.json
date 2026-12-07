@@ -1,0 +1,14 @@
+{
+  "response": {
+    "items": [
+      {
+        "id": 888,
+        "owner_id": 777,
+        "artist": "Алиса",
+        "title": "Трасса Е-95",
+        "duration": 215,
+        "url": "https://vk.example.com/audio/777_888.mp3"
+      }
+    ]
+  }
+}

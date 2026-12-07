@@ -1,0 +1,443 @@
+//! Yandex Music REST API (`api.music.yandex.net`) provider adapter.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use reqwest::Client;
+use serde::Deserialize;
+use tracing::info;
+
+use crate::crypto::{save_credentials, SecretStore, StoredCredentials};
+use crate::error::ProviderError;
+use crate::models::{
+    AccountProfile, AuthPayload, ExternalArtist, ExternalTrack, ProviderId, StreamPayload,
+    UserLibrarySnapshot,
+};
+
+use super::http::{
+    build_http_client, decode_json, ensure_success, join_url, require_access_token,
+    require_credentials,
+};
+use super::MusicProvider;
+
+const DEFAULT_API_BASE: &str = "https://api.music.yandex.net";
+
+/// Adapter for Yandex Music REST API.
+pub struct YandexMusicProvider {
+    client: Client,
+    secrets: Arc<dyn SecretStore>,
+    api_base: String,
+}
+
+impl YandexMusicProvider {
+    /// Creates a production [`YandexMusicProvider`] pointing to `api.music.yandex.net`.
+    pub fn new(secrets: Arc<dyn SecretStore>) -> Result<Self, ProviderError> {
+        Self::with_base_url(secrets, DEFAULT_API_BASE)
+    }
+
+    /// Creates a [`YandexMusicProvider`] with a custom base URL (for `wiremock` tests).
+    pub fn with_base_url(
+        secrets: Arc<dyn SecretStore>,
+        api_base: impl Into<String>,
+    ) -> Result<Self, ProviderError> {
+        Ok(Self {
+            client: build_http_client()?,
+            secrets,
+            api_base: api_base.into(),
+        })
+    }
+
+    fn auth_header(token: &str) -> String {
+        format!("OAuth {token}")
+    }
+}
+
+#[async_trait]
+impl MusicProvider for YandexMusicProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::Yandex
+    }
+
+    async fn authenticate(&self, payload: AuthPayload) -> Result<AccountProfile, ProviderError> {
+        let (access_token, refresh_token) = match payload {
+            AuthPayload::Token {
+                access_token,
+                refresh_token,
+            } => (access_token, refresh_token),
+            AuthPayload::OAuthCode { .. } | AuthPayload::SessionHeaders { .. } => {
+                return Err(ProviderError::AuthExpired {
+                    provider: ProviderId::Yandex,
+                });
+            }
+        };
+
+        let url = join_url(ProviderId::Yandex, &self.api_base, "account/status")?;
+        let resp = self
+            .client
+            .get(url)
+            .header("Authorization", Self::auth_header(&access_token))
+            .send()
+            .await?;
+        let status: YandexEnvelope<YandexAccountStatus> =
+            decode_json(ProviderId::Yandex, resp).await?;
+        let uid = status.result.account.uid.to_string();
+        let display_name = status
+            .result
+            .account
+            .display_name
+            .or(status.result.account.login);
+
+        let creds = StoredCredentials {
+            access_token: Some(access_token),
+            refresh_token,
+            external_user_id: Some(uid.clone()),
+            ..StoredCredentials::default()
+        };
+        save_credentials(self.secrets.as_ref(), ProviderId::Yandex, &creds)
+            .await
+            .map_err(|err| ProviderError::InvalidResponse {
+                provider: ProviderId::Yandex,
+                details: format!("secret save failed: {err}"),
+            })?;
+
+        info!(provider = "yandex", uid = %uid, "authenticated yandex music account");
+        Ok(AccountProfile {
+            external_user_id: uid,
+            display_name,
+        })
+    }
+
+    async fn refresh_session(&self) -> Result<(), ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let _ = require_access_token(ProviderId::Yandex, &creds)?;
+        Ok(())
+    }
+
+    async fn search_tracks(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ExternalTrack>, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let token = require_access_token(ProviderId::Yandex, &creds)?;
+        let mut url = join_url(ProviderId::Yandex, &self.api_base, "search")?;
+        url.query_pairs_mut()
+            .append_pair("text", query)
+            .append_pair("type", "track")
+            .append_pair("page", "0")
+            .append_pair("pageSize", &limit.clamp(1, 50).to_string());
+
+        let resp = self
+            .client
+            .get(url)
+            .header("Authorization", Self::auth_header(token))
+            .send()
+            .await?;
+        let parsed: YandexEnvelope<YandexSearchResult> =
+            decode_json(ProviderId::Yandex, resp).await?;
+
+        Ok(parsed
+            .result
+            .tracks
+            .map(|t| t.results.into_iter().map(Into::into).collect())
+            .unwrap_or_default())
+    }
+
+    async fn search_artists(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ExternalArtist>, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let token = require_access_token(ProviderId::Yandex, &creds)?;
+        let mut url = join_url(ProviderId::Yandex, &self.api_base, "search")?;
+        url.query_pairs_mut()
+            .append_pair("text", query)
+            .append_pair("type", "artist")
+            .append_pair("page", "0")
+            .append_pair("pageSize", &limit.clamp(1, 50).to_string());
+
+        let resp = self
+            .client
+            .get(url)
+            .header("Authorization", Self::auth_header(token))
+            .send()
+            .await?;
+        let parsed: YandexEnvelope<YandexSearchResult> =
+            decode_json(ProviderId::Yandex, resp).await?;
+
+        Ok(parsed
+            .result
+            .artists
+            .map(|a| a.results.into_iter().map(Into::into).collect())
+            .unwrap_or_default())
+    }
+
+    async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let token = require_access_token(ProviderId::Yandex, &creds)?;
+        let url = join_url(
+            ProviderId::Yandex,
+            &self.api_base,
+            &format!("tracks/{external_id}/download-info"),
+        )?;
+
+        let resp = self
+            .client
+            .get(url)
+            .header("Authorization", Self::auth_header(token))
+            .send()
+            .await?;
+        let info_list: YandexEnvelope<Vec<YandexDownloadInfo>> =
+            decode_json(ProviderId::Yandex, resp).await?;
+
+        let best = info_list
+            .result
+            .into_iter()
+            .filter(|d| d.direct_url.is_some() || !d.download_info_url.is_empty())
+            .max_by_key(|d| d.bitrate_in_kbps)
+            .ok_or_else(|| ProviderError::StreamUnavailable {
+                provider: ProviderId::Yandex,
+                reason: "no download-info variants returned".to_owned(),
+            })?;
+
+        let stream_url = best.direct_url.unwrap_or(best.download_info_url);
+        Ok(StreamPayload::DirectUrl {
+            url: stream_url,
+            format: best.codec,
+            bitrate_kbps: best.bitrate_in_kbps,
+            headers: HashMap::new(),
+        })
+    }
+
+    async fn set_track_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let token = require_access_token(ProviderId::Yandex, &creds)?;
+        let uid = creds
+            .external_user_id
+            .as_deref()
+            .ok_or(ProviderError::AuthExpired {
+                provider: ProviderId::Yandex,
+            })?;
+        let action = if liked { "add" } else { "remove" };
+        let url = join_url(
+            ProviderId::Yandex,
+            &self.api_base,
+            &format!("users/{uid}/likes/tracks/{action}"),
+        )?;
+
+        let resp = self
+            .client
+            .post(url)
+            .header("Authorization", Self::auth_header(token))
+            .form(&[("track-ids", external_id)])
+            .send()
+            .await?;
+        ensure_success(ProviderId::Yandex, resp).await.map(|_| ())
+    }
+
+    async fn set_artist_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let token = require_access_token(ProviderId::Yandex, &creds)?;
+        let uid = creds
+            .external_user_id
+            .as_deref()
+            .ok_or(ProviderError::AuthExpired {
+                provider: ProviderId::Yandex,
+            })?;
+        let action = if liked { "add" } else { "remove" };
+        let url = join_url(
+            ProviderId::Yandex,
+            &self.api_base,
+            &format!("users/{uid}/likes/artists/{action}"),
+        )?;
+
+        let resp = self
+            .client
+            .post(url)
+            .header("Authorization", Self::auth_header(token))
+            .form(&[("artist-ids", external_id)])
+            .send()
+            .await?;
+        ensure_success(ProviderId::Yandex, resp).await.map(|_| ())
+    }
+
+    async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Yandex).await?;
+        let token = require_access_token(ProviderId::Yandex, &creds)?;
+        let uid = creds
+            .external_user_id
+            .as_deref()
+            .ok_or(ProviderError::AuthExpired {
+                provider: ProviderId::Yandex,
+            })?;
+
+        let tracks_url = join_url(
+            ProviderId::Yandex,
+            &self.api_base,
+            &format!("users/{uid}/likes/tracks"),
+        )?;
+        let tracks_resp = self
+            .client
+            .get(tracks_url)
+            .header("Authorization", Self::auth_header(token))
+            .send()
+            .await?;
+        let liked_tracks_env: YandexEnvelope<YandexLikedTracksResponse> =
+            decode_json(ProviderId::Yandex, tracks_resp).await?;
+
+        let artists_url = join_url(
+            ProviderId::Yandex,
+            &self.api_base,
+            &format!("users/{uid}/likes/artists"),
+        )?;
+        let artists_resp = self
+            .client
+            .get(artists_url)
+            .header("Authorization", Self::auth_header(token))
+            .send()
+            .await?;
+        let liked_artists_env: YandexEnvelope<Vec<YandexArtist>> =
+            decode_json(ProviderId::Yandex, artists_resp).await?;
+
+        Ok(UserLibrarySnapshot {
+            liked_tracks: liked_tracks_env
+                .result
+                .library
+                .tracks
+                .into_iter()
+                .map(|t| {
+                    let mut ext: ExternalTrack = t.into();
+                    ext.is_liked = true;
+                    ext
+                })
+                .collect(),
+            liked_artists: liked_artists_env
+                .result
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexEnvelope<T> {
+    result: T,
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexAccountStatus {
+    account: YandexAccount,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YandexAccount {
+    uid: u64,
+    login: Option<String>,
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexSearchResult {
+    tracks: Option<YandexPaged<YandexTrack>>,
+    artists: Option<YandexPaged<YandexArtist>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexPaged<T> {
+    results: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexLikedTracksResponse {
+    library: YandexLibraryInner,
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexLibraryInner {
+    tracks: Vec<YandexTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YandexTrack {
+    id: serde_json::Value,
+    title: Option<String>,
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    artists: Vec<YandexArtistRef>,
+    cover_uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YandexArtistRef {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YandexArtist {
+    id: serde_json::Value,
+    name: String,
+    cover_uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YandexDownloadInfo {
+    codec: String,
+    bitrate_in_kbps: u32,
+    #[serde(default)]
+    download_info_url: String,
+    direct_url: Option<String>,
+}
+
+fn json_id_to_string(val: serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
+    }
+}
+
+impl From<YandexTrack> for ExternalTrack {
+    fn from(item: YandexTrack) -> Self {
+        let artist_names = item
+            .artists
+            .into_iter()
+            .map(|a| a.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cover_url = item
+            .cover_uri
+            .map(|u| format!("https://{}", u.replace("%%", "400x400")));
+        Self {
+            provider: ProviderId::Yandex,
+            external_id: json_id_to_string(item.id),
+            isrc: None,
+            title: item.title.unwrap_or_default(),
+            artist_names,
+            duration_ms: item.duration_ms.unwrap_or(0),
+            cover_url,
+            stream_quality: Some("mp3_320".to_owned()),
+            is_liked: false,
+        }
+    }
+}
+
+impl From<YandexArtist> for ExternalArtist {
+    fn from(item: YandexArtist) -> Self {
+        let avatar_url = item
+            .cover_uri
+            .map(|u| format!("https://{}", u.replace("%%", "400x400")));
+        Self {
+            provider: ProviderId::Yandex,
+            external_id: json_id_to_string(item.id),
+            name: item.name,
+            avatar_url,
+            sample_titles: Vec::new(),
+        }
+    }
+}

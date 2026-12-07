@@ -1,0 +1,339 @@
+//! VK Music (`api.vk.com/method`) provider adapter.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use reqwest::Client;
+use serde::Deserialize;
+use tracing::info;
+
+use crate::crypto::{save_credentials, SecretStore, StoredCredentials};
+use crate::error::ProviderError;
+use crate::models::{
+    AccountProfile, AuthPayload, ExternalArtist, ExternalTrack, ProviderId, StreamPayload,
+    UserLibrarySnapshot,
+};
+
+use super::http::{
+    build_http_client, decode_json, join_url, require_access_token, require_credentials,
+};
+use super::MusicProvider;
+
+const DEFAULT_API_BASE: &str = "https://api.vk.com/method";
+const VK_API_VERSION: &str = "5.199";
+
+/// Adapter for VK Music audio API.
+pub struct VkMusicProvider {
+    client: Client,
+    secrets: Arc<dyn SecretStore>,
+    api_base: String,
+}
+
+impl VkMusicProvider {
+    /// Creates a production [`VkMusicProvider`] pointing to `api.vk.com/method`.
+    pub fn new(secrets: Arc<dyn SecretStore>) -> Result<Self, ProviderError> {
+        Self::with_base_url(secrets, DEFAULT_API_BASE)
+    }
+
+    /// Creates a [`VkMusicProvider`] with a custom base URL (for `wiremock` tests).
+    pub fn with_base_url(
+        secrets: Arc<dyn SecretStore>,
+        api_base: impl Into<String>,
+    ) -> Result<Self, ProviderError> {
+        Ok(Self {
+            client: build_http_client()?,
+            secrets,
+            api_base: api_base.into(),
+        })
+    }
+
+    async fn call_method<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        token: &str,
+        extra_params: &[(&str, &str)],
+    ) -> Result<T, ProviderError> {
+        let mut url = join_url(ProviderId::Vk, &self.api_base, method)?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("access_token", token);
+            pairs.append_pair("v", VK_API_VERSION);
+            for (k, v) in extra_params {
+                pairs.append_pair(k, v);
+            }
+        }
+        let resp = self.client.get(url).send().await?;
+        let env: VkEnvelope<T> = decode_json(ProviderId::Vk, resp).await?;
+        if let Some(err) = env.error {
+            if err.error_code == 5 || err.error_code == 1117 {
+                return Err(ProviderError::AuthExpired {
+                    provider: ProviderId::Vk,
+                });
+            }
+            if err.error_code == 6 || err.error_code == 29 {
+                return Err(ProviderError::RateLimited {
+                    provider: ProviderId::Vk,
+                    retry_after_secs: Some(3),
+                });
+            }
+            return Err(ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: format!("VK error {}: {}", err.error_code, err.error_msg),
+            });
+        }
+        env.response.ok_or_else(|| ProviderError::InvalidResponse {
+            provider: ProviderId::Vk,
+            details: "missing response field in VK payload".to_owned(),
+        })
+    }
+}
+
+#[async_trait]
+impl MusicProvider for VkMusicProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::Vk
+    }
+
+    async fn authenticate(&self, payload: AuthPayload) -> Result<AccountProfile, ProviderError> {
+        let (access_token, refresh_token) = match payload {
+            AuthPayload::Token {
+                access_token,
+                refresh_token,
+            } => (access_token, refresh_token),
+            AuthPayload::OAuthCode { .. } | AuthPayload::SessionHeaders { .. } => {
+                return Err(ProviderError::AuthExpired {
+                    provider: ProviderId::Vk,
+                });
+            }
+        };
+
+        let users: Vec<VkUser> = self.call_method("users.get", &access_token, &[]).await?;
+        let user = users.into_iter().next().ok_or(ProviderError::AuthExpired {
+            provider: ProviderId::Vk,
+        })?;
+
+        let uid = user.id.to_string();
+        let full_name = format!("{} {}", user.first_name, user.last_name);
+        let display_name = Some(full_name.trim().to_owned());
+
+        let creds = StoredCredentials {
+            access_token: Some(access_token),
+            refresh_token,
+            external_user_id: Some(uid.clone()),
+            ..StoredCredentials::default()
+        };
+        save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
+            .await
+            .map_err(|err| ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: format!("secret save failed: {err}"),
+            })?;
+
+        info!(provider = "vk", uid = %uid, "authenticated vk music account");
+        Ok(AccountProfile {
+            external_user_id: uid,
+            display_name,
+        })
+    }
+
+    async fn refresh_session(&self) -> Result<(), ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let _ = require_access_token(ProviderId::Vk, &creds)?;
+        Ok(())
+    }
+
+    async fn search_tracks(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ExternalTrack>, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let count = limit.clamp(1, 100).to_string();
+        let list: VkAudioList = self
+            .call_method("audio.search", token, &[("q", query), ("count", &count)])
+            .await?;
+        Ok(list.items.into_iter().map(Into::into).collect())
+    }
+
+    async fn search_artists(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ExternalArtist>, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let count = limit.clamp(1, 50).to_string();
+        let list: VkArtistList = self
+            .call_method(
+                "audio.searchArtists",
+                token,
+                &[("q", query), ("count", &count)],
+            )
+            .await?;
+        Ok(list.items.into_iter().map(Into::into).collect())
+    }
+
+    async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let items: Vec<VkAudioItem> = self
+            .call_method("audio.getById", token, &[("audios", external_id)])
+            .await?;
+        let item = items
+            .into_iter()
+            .next()
+            .ok_or_else(|| ProviderError::StreamUnavailable {
+                provider: ProviderId::Vk,
+                reason: "audio item not found".to_owned(),
+            })?;
+
+        let stream_url = item
+            .url
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| ProviderError::StreamUnavailable {
+                provider: ProviderId::Vk,
+                reason: "audio URL restricted or empty".to_owned(),
+            })?;
+
+        let format = if stream_url.contains(".m3u8") {
+            "hls"
+        } else {
+            "mp3"
+        };
+
+        Ok(StreamPayload::DirectUrl {
+            url: stream_url,
+            format: format.to_owned(),
+            bitrate_kbps: 320,
+            headers: HashMap::new(),
+        })
+    }
+
+    async fn set_track_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let (owner_id, audio_id) =
+            external_id
+                .split_once('_')
+                .ok_or_else(|| ProviderError::InvalidResponse {
+                    provider: ProviderId::Vk,
+                    details: format!("invalid VK audio id `{external_id}`"),
+                })?;
+
+        let method = if liked { "audio.add" } else { "audio.delete" };
+        let _: serde_json::Value = self
+            .call_method(method, token, &[("owner_id", owner_id), ("audio_id", audio_id)])
+            .await?;
+        Ok(())
+    }
+
+    async fn set_artist_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let method = if liked {
+            "audio.followArtist"
+        } else {
+            "audio.unfollowArtist"
+        };
+        let _: serde_json::Value = self
+            .call_method(method, token, &[("artist_id", external_id)])
+            .await?;
+        Ok(())
+    }
+
+    async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
+        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let list: VkAudioList = self
+            .call_method("audio.get", token, &[("count", "100")])
+            .await?;
+
+        Ok(UserLibrarySnapshot {
+            liked_tracks: list
+                .items
+                .into_iter()
+                .map(|item| {
+                    let mut track: ExternalTrack = item.into();
+                    track.is_liked = true;
+                    track
+                })
+                .collect(),
+            liked_artists: Vec::new(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VkEnvelope<T> {
+    response: Option<T>,
+    error: Option<VkApiError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkApiError {
+    error_code: i64,
+    error_msg: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkUser {
+    id: i64,
+    first_name: String,
+    last_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkAudioList {
+    items: Vec<VkAudioItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkAudioItem {
+    id: i64,
+    owner_id: i64,
+    artist: String,
+    title: String,
+    duration: u64,
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkArtistList {
+    items: Vec<VkArtistItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkArtistItem {
+    id: String,
+    name: String,
+}
+
+impl From<VkAudioItem> for ExternalTrack {
+    fn from(item: VkAudioItem) -> Self {
+        Self {
+            provider: ProviderId::Vk,
+            external_id: format!("{}_{}", item.owner_id, item.id),
+            isrc: None,
+            title: item.title,
+            artist_names: item.artist,
+            duration_ms: item.duration.saturating_mul(1000),
+            cover_url: None,
+            stream_quality: Some("mp3_320".to_owned()),
+            is_liked: false,
+        }
+    }
+}
+
+impl From<VkArtistItem> for ExternalArtist {
+    fn from(item: VkArtistItem) -> Self {
+        Self {
+            provider: ProviderId::Vk,
+            external_id: item.id,
+            name: item.name,
+            avatar_url: None,
+            sample_titles: Vec::new(),
+        }
+    }
+}

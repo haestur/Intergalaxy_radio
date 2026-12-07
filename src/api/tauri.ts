@@ -2,11 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AccountDto,
+  AuthPayload,
   CanonicalArtist,
   CanonicalTrack,
   LibraryIndexedEvent,
   PlayerStateDto,
   PlaylistDto,
+  ProviderId,
   SearchResultDto,
   SessionExpiredEvent,
   SyncQueueProgressEvent,
@@ -20,6 +22,18 @@ export const tauriApi = {
   async listAccounts(): Promise<AccountDto[]> {
     if (!hasTauriRuntime()) return [];
     return invoke<AccountDto[]>("provider_list_accounts");
+  },
+
+  async connectProvider(
+    provider: ProviderId,
+    credentials: AuthPayload,
+  ): Promise<AccountDto> {
+    return invoke<AccountDto>("provider_connect", { provider, credentials });
+  },
+
+  async disconnectProvider(provider: ProviderId): Promise<void> {
+    if (!hasTauriRuntime()) return;
+    return invoke<void>("provider_disconnect", { provider });
   },
 
   async searchLibrary(query: string, includeOnline: boolean): Promise<SearchResultDto> {

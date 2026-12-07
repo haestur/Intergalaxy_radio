@@ -16,6 +16,23 @@ export type ArtistSyncStatus =
 
 export type PlaybackStatus = "stopped" | "buffering" | "playing" | "paused";
 
+export type AuthPayload =
+  | {
+      kind: "oauthCode";
+      code: string;
+      codeVerifier: string | null;
+      redirectUri: string | null;
+    }
+  | {
+      kind: "token";
+      accessToken: string;
+      refreshToken: string | null;
+    }
+  | {
+      kind: "sessionHeaders";
+      headers: Record<string, string>;
+    };
+
 export interface AccountDto {
   id: string;
   provider: ProviderId;

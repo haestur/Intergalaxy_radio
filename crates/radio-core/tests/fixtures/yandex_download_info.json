@@ -1,0 +1,16 @@
+{
+  "result": [
+    {
+      "codec": "mp3",
+      "bitrateInKbps": 192,
+      "downloadInfoUrl": "https://storage.example.com/ym/192.mp3",
+      "directUrl": "https://cdn.example.com/ym/192.mp3"
+    },
+    {
+      "codec": "flac",
+      "bitrateInKbps": 960,
+      "downloadInfoUrl": "https://storage.example.com/ym/960.flac",
+      "directUrl": "https://cdn.example.com/ym/960.flac"
+    }
+  ]
+}

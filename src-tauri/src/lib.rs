@@ -1,19 +1,22 @@
 mod commands;
 mod error;
 mod os_media;
+mod secrets;
 
 use std::sync::Arc;
 
-use radio_core::crypto::InMemorySecretStore;
+use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
 use radio_core::player::PlayerController;
+use radio_core::providers::ProviderRegistry;
 use tauri::Manager;
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::AppState;
+use crate::secrets::PlatformSecretStore;
 
-/// Initializes tracing, SQLite storage, and starts the Tauri application.
+/// Initializes tracing, SQLite storage, platform secret store, and starts Tauri.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -28,9 +31,14 @@ pub fn run() {
             let db = tauri::async_runtime::block_on(Database::connect(&db_path))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
+            let secrets: Arc<dyn SecretStore> = Arc::new(PlatformSecretStore::new());
+            let providers = ProviderRegistry::with_default_providers(Arc::clone(&secrets))
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+
             app.manage(AppState {
                 db,
-                secrets: Arc::new(InMemorySecretStore::new()),
+                secrets,
+                providers,
                 player: Mutex::new(PlayerController::new()),
             });
 
@@ -38,6 +46,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::provider_list_accounts,
+            commands::provider_connect,
+            commands::provider_disconnect,
             commands::library_search,
             commands::library_get_liked_tracks,
             commands::library_get_artists,

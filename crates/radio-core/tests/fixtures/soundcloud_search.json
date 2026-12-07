@@ -1,0 +1,15 @@
+{
+  "collection": [
+    {
+      "id": 999,
+      "title": "Deep Space Ambient",
+      "duration": 310000,
+      "artwork_url": "https://i1.sndcdn.com/artworks-999.jpg",
+      "user": {
+        "id": 555,
+        "username": "NebulaDJ",
+        "avatar_url": "https://i1.sndcdn.com/avatars-555.jpg"
+      }
+    }
+  ]
+}

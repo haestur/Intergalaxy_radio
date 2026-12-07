@@ -1,0 +1,18 @@
+{
+  "streamingData": {
+    "adaptiveFormats": [
+      {
+        "itag": 140,
+        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+        "bitrate": 128000,
+        "url": "https://audio.example.com/ytm/140"
+      },
+      {
+        "itag": 251,
+        "mimeType": "audio/webm; codecs=\"opus\"",
+        "bitrate": 160000,
+        "url": "https://audio.example.com/ytm/251"
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "result": {
+    "tracks": {
+      "results": [
+        {
+          "id": 424242,
+          "title": "Трава у дома",
+          "durationMs": 238000,
+          "artists": [{ "name": "Земляне" }],
+          "coverUri": "avatars.yandex.net/get-music-content/123/%%"
+        }
+      ]
+    }
+  }
+}

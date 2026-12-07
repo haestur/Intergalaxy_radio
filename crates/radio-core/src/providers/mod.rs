@@ -1,15 +1,36 @@
-//! Streaming provider trait and isolated provider adapters.
+//! Streaming provider trait, registry, and isolated provider adapters.
 //!
 //! Each streaming service lives in its own module and must not depend on any
 //! other provider module.
 
-use async_trait::async_trait;
+pub mod apple;
+mod http;
+pub mod soundcloud;
+pub mod spotify;
+pub mod vk;
+pub mod yandex;
+pub mod ytmusic;
 
-use crate::error::ProviderError;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use uuid::Uuid;
+
+use crate::crypto::{clear_credentials, SecretStore};
+use crate::db::Database;
+use crate::error::{CoreError, ProviderError};
 use crate::models::{
-    AccountProfile, AuthPayload, ExternalArtist, ExternalTrack, ProviderId, StreamPayload,
-    UserLibrarySnapshot,
+    AccountDto, AccountProfile, AccountStatus, AuthPayload, ExternalArtist, ExternalTrack,
+    ProviderId, StreamPayload, UserLibrarySnapshot,
 };
+
+use self::apple::AppleMusicProvider;
+use self::soundcloud::SoundCloudProvider;
+use self::spotify::SpotifyProvider;
+use self::vk::VkMusicProvider;
+use self::yandex::YandexMusicProvider;
+use self::ytmusic::YtMusicProvider;
 
 /// Unified async interface implemented by all 6 music streaming adapters.
 #[async_trait]
@@ -48,4 +69,81 @@ pub trait MusicProvider: Send + Sync {
 
     /// Fetches the user's liked tracks and artists snapshot for initial indexing.
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError>;
+}
+
+/// Registry holding configured [`MusicProvider`] adapters keyed by [`ProviderId`].
+#[derive(Default)]
+pub struct ProviderRegistry {
+    providers: HashMap<ProviderId, Arc<dyn MusicProvider>>,
+}
+
+impl ProviderRegistry {
+    /// Creates an empty provider registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers or replaces a provider adapter.
+    pub fn register(&mut self, provider: Arc<dyn MusicProvider>) {
+        self.providers.insert(provider.id(), provider);
+    }
+
+    /// Builds a registry containing production adapters for all 6 supported providers.
+    pub fn with_default_providers(secrets: Arc<dyn SecretStore>) -> Result<Self, ProviderError> {
+        let mut registry = Self::new();
+        registry.register(Arc::new(SpotifyProvider::new(Arc::clone(&secrets))?));
+        registry.register(Arc::new(AppleMusicProvider::new(Arc::clone(&secrets))?));
+        registry.register(Arc::new(YtMusicProvider::new(Arc::clone(&secrets))?));
+        registry.register(Arc::new(YandexMusicProvider::new(Arc::clone(&secrets))?));
+        registry.register(Arc::new(VkMusicProvider::new(Arc::clone(&secrets))?));
+        registry.register(Arc::new(SoundCloudProvider::new(secrets)?));
+        Ok(registry)
+    }
+
+    /// Looks up a provider adapter by its identifier.
+    #[must_use]
+    pub fn get(&self, id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
+        self.providers.get(&id).cloned()
+    }
+}
+
+/// Authenticates a provider, persists its secret credentials, and records the account in SQLite.
+pub async fn connect_provider(
+    db: &Database,
+    registry: &ProviderRegistry,
+    provider_id: ProviderId,
+    payload: AuthPayload,
+) -> Result<AccountDto, CoreError> {
+    let provider = registry
+        .get(provider_id)
+        .ok_or(ProviderError::NotImplemented {
+            provider: provider_id,
+            operation: "connect",
+        })?;
+
+    let profile = provider.authenticate(payload).await?;
+    let account_id = Uuid::new_v4().to_string();
+    let account = db
+        .upsert_account(
+            &account_id,
+            provider_id,
+            profile.display_name.as_deref(),
+            AccountStatus::Active,
+            None,
+        )
+        .await?;
+
+    Ok(account)
+}
+
+/// Clears stored credentials from [`SecretStore`] and removes the account from SQLite.
+pub async fn disconnect_provider(
+    db: &Database,
+    secrets: &dyn SecretStore,
+    provider_id: ProviderId,
+) -> Result<(), CoreError> {
+    clear_credentials(secrets, provider_id).await?;
+    db.delete_account(provider_id).await?;
+    Ok(())
 }

@@ -1,0 +1,17 @@
+{
+  "tracks": {
+    "items": [
+      {
+        "id": "sp-track-1",
+        "name": "Supermassive Black Hole",
+        "duration_ms": 209000,
+        "is_playable": true,
+        "artists": [{ "name": "Muse" }],
+        "album": {
+          "images": [{ "url": "https://cdn.example.com/muse.jpg" }]
+        },
+        "external_ids": { "isrc": "GBAHT0600083" }
+      }
+    ]
+  }
+}

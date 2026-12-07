@@ -132,6 +132,66 @@ impl Database {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// Inserts or updates a provider account record (without storing any secrets).
+    pub async fn upsert_account(
+        &self,
+        id: &str,
+        provider: ProviderId,
+        display_name: Option<&str>,
+        status: AccountStatus,
+        last_sync_at: Option<i64>,
+    ) -> Result<AccountDto, StorageError> {
+        sqlx::query(
+            "INSERT INTO accounts (id, provider, display_name, status, last_sync_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(provider) DO UPDATE SET
+                display_name = excluded.display_name,
+                status = excluded.status,
+                last_sync_at = COALESCE(excluded.last_sync_at, accounts.last_sync_at)",
+        )
+        .bind(id)
+        .bind(provider.as_str())
+        .bind(display_name)
+        .bind(status.as_str())
+        .bind(last_sync_at)
+        .execute(&self.pool)
+        .await?;
+
+        let row: AccountRow = sqlx::query_as(
+            "SELECT id, provider, display_name, status, last_sync_at
+             FROM accounts
+             WHERE provider = ?",
+        )
+        .bind(provider.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+
+        row.try_into()
+    }
+
+    /// Updates the connection status of an existing provider account.
+    pub async fn update_account_status(
+        &self,
+        provider: ProviderId,
+        status: AccountStatus,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE accounts SET status = ? WHERE provider = ?")
+            .bind(status.as_str())
+            .bind(provider.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Removes a provider account record from SQLite.
+    pub async fn delete_account(&self, provider: ProviderId) -> Result<(), StorageError> {
+        sqlx::query("DELETE FROM accounts WHERE provider = ?")
+            .bind(provider.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Lists liked canonical tracks with pagination.
     pub async fn get_liked_tracks(
         &self,
@@ -504,5 +564,39 @@ mod tests {
             .await
             .expect("post-delete search");
         assert!(after_delete.is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_upsert_status_and_delete() {
+        let db = Database::connect_in_memory()
+            .await
+            .expect("in-memory db init");
+
+        let created = db
+            .upsert_account(
+                "acc-1",
+                ProviderId::Yandex,
+                Some("CosmoListener"),
+                AccountStatus::Active,
+                None,
+            )
+            .await
+            .expect("upsert account");
+        assert_eq!(created.provider, ProviderId::Yandex);
+        assert_eq!(created.status, AccountStatus::Active);
+
+        db.update_account_status(ProviderId::Yandex, AccountStatus::Expired)
+            .await
+            .expect("update status");
+
+        let accounts = db.list_accounts().await.expect("list accounts");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].status, AccountStatus::Expired);
+
+        db.delete_account(ProviderId::Yandex)
+            .await
+            .expect("delete account");
+        let after = db.list_accounts().await.expect("list after delete");
+        assert!(after.is_empty());
     }
 }

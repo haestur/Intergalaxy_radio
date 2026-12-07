@@ -1,0 +1,20 @@
+{
+  "results": {
+    "songs": {
+      "data": [
+        {
+          "id": "am-song-1",
+          "attributes": {
+            "name": "Starlight",
+            "artistName": "Muse",
+            "durationInMillis": 240000,
+            "isrc": "GBAHT0600084",
+            "artwork": {
+              "url": "https://is1-ssl.mzstatic.com/{w}x{h}bb.jpg"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

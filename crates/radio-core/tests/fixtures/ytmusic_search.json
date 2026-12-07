@@ -1,0 +1,12 @@
+{
+  "tracks": [
+    {
+      "videoId": "ytm-vid-1",
+      "title": "Orbital Drift",
+      "artists": ["Solaris"],
+      "durationSeconds": 195,
+      "thumbnailUrl": "https://i.ytimg.com/vi/ytm-vid-1/hqdefault.jpg"
+    }
+  ],
+  "artists": []
+}

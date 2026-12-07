@@ -4,9 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
 use radio_core::models::{
-    AccountDto, CanonicalArtist, CanonicalTrack, PlayerStateDto, PlaylistDto, SearchResultDto,
+    AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, PlayerStateDto, PlaylistDto,
+    ProviderId, SearchResultDto,
 };
 use radio_core::player::PlayerController;
+use radio_core::providers::{connect_provider, disconnect_provider, ProviderRegistry};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -15,9 +17,8 @@ use crate::error::AppError;
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub db: Database,
-    // Consumed by Stage 2 provider authentication commands.
-    #[allow(dead_code)]
     pub secrets: Arc<dyn SecretStore>,
+    pub providers: ProviderRegistry,
     pub player: Mutex<PlayerController>,
 }
 
@@ -26,6 +27,27 @@ pub async fn provider_list_accounts(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<AccountDto>, AppError> {
     state.db.list_accounts().await.map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn provider_connect(
+    state: tauri::State<'_, AppState>,
+    provider: ProviderId,
+    credentials: AuthPayload,
+) -> Result<AccountDto, AppError> {
+    connect_provider(&state.db, &state.providers, provider, credentials)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn provider_disconnect(
+    state: tauri::State<'_, AppState>,
+    provider: ProviderId,
+) -> Result<(), AppError> {
+    disconnect_provider(&state.db, state.secrets.as_ref(), provider)
+        .await
+        .map_err(AppError::from)
 }
 
 #[tauri::command]

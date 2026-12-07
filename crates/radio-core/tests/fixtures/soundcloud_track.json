@@ -1,0 +1,21 @@
+{
+  "id": 999,
+  "title": "Deep Space Ambient",
+  "duration": 310000,
+  "artwork_url": null,
+  "user": {
+    "id": 555,
+    "username": "NebulaDJ",
+    "avatar_url": null
+  },
+  "media": {
+    "transcodings": [
+      {
+        "url": "{{MOCK_URL}}/stream/sc-999",
+        "format": {
+          "protocol": "progressive"
+        }
+      }
+    ]
+  }
+}
