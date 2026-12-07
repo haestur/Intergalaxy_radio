@@ -1466,7 +1466,12 @@ mod tests {
             .expect("in-memory db init");
 
         let playlist = db
-            .create_playlist("Космический микс", Some("VK + YT + Yandex"), 1_700_000_000)
+            .create_playlist(
+                "pl-1",
+                "Космический микс",
+                Some("VK + YT + Yandex"),
+                1_700_000_000,
+            )
             .await
             .expect("create playlist");
 
