@@ -1,5 +1,6 @@
 //! YouTube Music Innertube (`youtubei/v1`) provider adapter.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -754,10 +755,9 @@ fn extract_ytm_continuation(value: &Value) -> Option<String> {
             {
                 return Some(tok.to_owned());
             }
-            if let Some(tok) = map
-                .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
-                .and_then(|v| v.as_str())
-            {
+            let cont_ptr =
+                "/continuationItemRenderer/continuationEndpoint/continuationCommand/token";
+            if let Some(tok) = value.pointer(cont_ptr).and_then(|v| v.as_str()) {
                 return Some(tok.to_owned());
             }
             for child in map.values() {

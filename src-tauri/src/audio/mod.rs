@@ -1,7 +1,9 @@
 //! Hybrid audio output engine: native Desktop `rodio` decoder + authenticated HTTP proxy.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_os = "android"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -20,6 +22,7 @@ use radio_core::models::StreamPayload;
 use radio_core::player::AudioSink;
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
 const MAX_NATIVE_AUDIO_BYTES: usize = 96 * 1024 * 1024;
 const MAX_ALLOWED_HLS_URLS: usize = 2048;
 
@@ -313,9 +316,9 @@ mod desktop_rodio {
 /// Hybrid audio backend combining Desktop `rodio` decoding and an authenticated HTTP proxy.
 pub struct HybridAudioSink {
     proxy: Arc<ProxyState>,
-    http: reqwest::Client,
-    volume_bits: AtomicU64,
     using_native: AtomicBool,
+    #[cfg(not(target_os = "android"))]
+    volume_bits: AtomicU64,
     #[cfg(not(target_os = "android"))]
     rodio: desktop_rodio::DesktopRodioHandle,
 }
@@ -342,7 +345,7 @@ impl HybridAudioSink {
         let proxy = Arc::new(ProxyState {
             token,
             port,
-            http: http.clone(),
+            http,
             active_target: RwLock::new(None),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
         });
@@ -357,14 +360,15 @@ impl HybridAudioSink {
 
         Ok(Self {
             proxy,
-            http,
-            volume_bits: AtomicU64::new(1.0_f64.to_bits()),
             using_native: AtomicBool::new(false),
+            #[cfg(not(target_os = "android"))]
+            volume_bits: AtomicU64::new(1.0_f64.to_bits()),
             #[cfg(not(target_os = "android"))]
             rodio,
         })
     }
 
+    #[cfg(not(target_os = "android"))]
     fn current_volume(&self) -> f32 {
         (f64::from_bits(self.volume_bits.load(Ordering::Relaxed)) as f32).clamp(0.0, 1.0)
     }
@@ -389,6 +393,7 @@ impl HybridAudioSink {
         *guard = None;
     }
 
+    #[cfg(not(target_os = "android"))]
     async fn fetch_direct_bytes(
         &self,
         url: &str,
@@ -396,6 +401,7 @@ impl HybridAudioSink {
     ) -> Result<Vec<u8>, PlayerError> {
         let header_map = build_header_map(headers, None);
         let resp = self
+            .proxy
             .http
             .get(url)
             .headers(header_map)
@@ -510,12 +516,16 @@ impl AudioSink for HybridAudioSink {
 
     async fn set_volume(&self, volume: f32) -> Result<(), PlayerError> {
         let clamped = volume.clamp(0.0, 1.0);
-        self.volume_bits
-            .store((clamped as f64).to_bits(), Ordering::Relaxed);
         #[cfg(not(target_os = "android"))]
-        if self.using_native.load(Ordering::Relaxed) {
-            self.rodio.set_volume(clamped);
+        {
+            self.volume_bits
+                .store((clamped as f64).to_bits(), Ordering::Relaxed);
+            if self.using_native.load(Ordering::Relaxed) {
+                self.rodio.set_volume(clamped);
+            }
         }
+        #[cfg(target_os = "android")]
+        let _ = clamped;
         Ok(())
     }
 
