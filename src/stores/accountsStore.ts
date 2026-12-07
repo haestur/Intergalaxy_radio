@@ -1,6 +1,11 @@
 import { createStore } from "solid-js/store";
 import { tauriApi } from "../api/tauri";
-import type { AccountDto, AuthPayload, ProviderId } from "../api/types";
+import type {
+  AccountDto,
+  AuthPayload,
+  BrowserAuthResult,
+  ProviderId,
+} from "../api/types";
 
 export interface AccountsState {
   accounts: AccountDto[];
@@ -28,6 +33,44 @@ export async function loadAccounts(): Promise<void> {
     setAccountsState("error", extractErrorMessage(err));
   } finally {
     setAccountsState("isLoading", false);
+  }
+}
+
+export async function startBrowserSignIn(
+  provider: ProviderId,
+  clientId: string | null = null,
+  developerJwt: string | null = null,
+): Promise<boolean> {
+  setAccountsState("connectingProvider", provider);
+  setAccountsState("error", null);
+  try {
+    await tauriApi.startBrowserAuth(provider, clientId, developerJwt);
+    return true;
+  } catch (err) {
+    setAccountsState("error", extractErrorMessage(err));
+    setAccountsState("connectingProvider", null);
+    return false;
+  }
+}
+
+export function applyBrowserAuthResult(result: BrowserAuthResult): void {
+  setAccountsState("connectingProvider", null);
+  if (result.error) {
+    setAccountsState("error", result.error);
+    return;
+  }
+  const account = result.account;
+  if (account) {
+    setAccountsState("error", null);
+    setAccountsState("accounts", (prev) => {
+      const others = prev.filter((item) => item.provider !== account.provider);
+      return [...others, account].sort((a, b) =>
+        a.provider.localeCompare(b.provider),
+      );
+    });
+    setAccountsState("expiredProviders", (prev) =>
+      prev.filter((p) => p !== account.provider),
+    );
   }
 }
 

@@ -15,7 +15,11 @@ import { ConnectionsPage } from "./pages/Connections";
 import { LibraryPage } from "./pages/Library";
 import { PlaylistsPage } from "./pages/Playlists";
 import { SearchPage } from "./pages/Search";
-import { loadAccounts, markSessionExpired } from "./stores/accountsStore";
+import {
+  applyBrowserAuthResult,
+  loadAccounts,
+  markSessionExpired,
+} from "./stores/accountsStore";
 import { libraryState, loadInitialLibrary } from "./stores/libraryStore";
 import {
   applyPlayerEvent,
@@ -47,6 +51,11 @@ export const App: Component = () => {
     });
     void tauriApi
       .onSessionExpired((evt) => markSessionExpired(evt.provider))
+      .then((fn) => {
+        unlistenFns.push(fn);
+      });
+    void tauriApi
+      .onBrowserAuthCompleted(applyBrowserAuthResult)
       .then((fn) => {
         unlistenFns.push(fn);
       });

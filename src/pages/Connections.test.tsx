@@ -5,7 +5,10 @@ import { tauriApi } from "../api/tauri";
 import { ConnectionsPage } from "./Connections";
 
 describe("ConnectionsPage", () => {
-  it("renders all 6 providers and connects Yandex account via IPC wrapper", async () => {
+  it("supports browser login and manual token connect for all 6 providers", async () => {
+    const browserSpy = vi
+      .spyOn(tauriApi, "startBrowserAuth")
+      .mockResolvedValue();
     const connectSpy = vi
       .spyOn(tauriApi, "connectProvider")
       .mockResolvedValue({
@@ -25,16 +28,27 @@ describe("ConnectionsPage", () => {
     expect(screen.getByText("SoundCloud")).toBeInTheDocument();
     expect(screen.getByText("Apple Music")).toBeInTheDocument();
 
-    const connectButtons = screen.getAllByRole("button", {
-      name: "Подключить",
+    const browserButtons = screen.getAllByRole("button", {
+      name: "Войти через браузер",
     });
-    expect(connectButtons).toHaveLength(6);
+    expect(browserButtons).toHaveLength(6);
 
-    const firstButton = connectButtons[0];
-    expect(firstButton).toBeDefined();
-    if (firstButton) {
-      fireEvent.click(firstButton);
+    const firstBrowserBtn = browserButtons[0];
+    expect(firstBrowserBtn).toBeDefined();
+    if (firstBrowserBtn) {
+      fireEvent.click(firstBrowserBtn);
     }
+    await vi.waitFor(() => {
+      expect(browserSpy).toHaveBeenCalledWith("yandex", null, null);
+    });
+
+    const tokenButtons = screen.getAllByRole("button", { name: "Токен" });
+    const firstTokenBtn = tokenButtons[0];
+    expect(firstTokenBtn).toBeDefined();
+    if (firstTokenBtn) {
+      fireEvent.click(firstTokenBtn);
+    }
+
     const input = screen.getByPlaceholderText("Токен доступа");
     fireEvent.input(input, { target: { value: "ym-oauth-secret" } });
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
@@ -48,6 +62,7 @@ describe("ConnectionsPage", () => {
     });
 
     expect(await screen.findByText("Космонавт")).toBeInTheDocument();
+    browserSpy.mockRestore();
     connectSpy.mockRestore();
   });
 });

@@ -74,21 +74,25 @@ impl MusicProvider for SpotifyProvider {
     }
 
     async fn authenticate(&self, payload: AuthPayload) -> Result<AccountProfile, ProviderError> {
-        let (access_token, refresh_token) = match payload {
+        let (access_token, refresh_token, client_id) = match payload {
             AuthPayload::Token {
                 access_token,
                 refresh_token,
-            } => (access_token, refresh_token),
+            } => (access_token, refresh_token, None),
             AuthPayload::OAuthCode {
                 code,
                 code_verifier,
                 redirect_uri,
+                client_id,
             } => {
                 let token_url = join_url(ProviderId::Spotify, &self.accounts_base, "api/token")?;
                 let mut params = vec![
                     ("grant_type", "authorization_code".to_owned()),
                     ("code", code),
                 ];
+                if let Some(cid) = client_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                    params.push(("client_id", cid.clone()));
+                }
                 if let Some(verifier) = code_verifier {
                     params.push(("code_verifier", verifier));
                 }
@@ -98,7 +102,7 @@ impl MusicProvider for SpotifyProvider {
                 let resp = self.client.post(token_url).form(&params).send().await?;
                 let token_res: SpotifyTokenResponse =
                     decode_json(ProviderId::Spotify, resp).await?;
-                (token_res.access_token, token_res.refresh_token)
+                (token_res.access_token, token_res.refresh_token, client_id)
             }
             AuthPayload::SessionHeaders { .. } => {
                 return Err(ProviderError::AuthExpired {
@@ -112,6 +116,7 @@ impl MusicProvider for SpotifyProvider {
             access_token: Some(access_token),
             refresh_token,
             external_user_id: Some(profile.external_user_id.clone()),
+            client_id,
             ..StoredCredentials::default()
         };
         save_credentials(self.secrets.as_ref(), ProviderId::Spotify, &creds)
@@ -121,11 +126,7 @@ impl MusicProvider for SpotifyProvider {
                 details: format!("secret save failed: {err}"),
             })?;
 
-        info!(
-            provider = "spotify",
-            user_id = %profile.external_user_id,
-            "authenticated spotify account"
-        );
+        info!(provider = "spotify", "authenticated spotify account");
         Ok(profile)
     }
 
@@ -140,10 +141,13 @@ impl MusicProvider for SpotifyProvider {
             })?;
 
         let token_url = join_url(ProviderId::Spotify, &self.accounts_base, "api/token")?;
-        let params = [
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.as_str()),
+        let mut params = vec![
+            ("grant_type", "refresh_token".to_owned()),
+            ("refresh_token", refresh),
         ];
+        if let Some(cid) = creds.client_id.as_ref().filter(|s| !s.trim().is_empty()) {
+            params.push(("client_id", cid.clone()));
+        }
         let resp = self.client.post(token_url).form(&params).send().await?;
         let token_res: SpotifyTokenResponse = decode_json(ProviderId::Spotify, resp).await?;
 

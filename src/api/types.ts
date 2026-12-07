@@ -22,6 +22,7 @@ export type AuthPayload =
       code: string;
       codeVerifier: string | null;
       redirectUri: string | null;
+      clientId: string | null;
     }
   | {
       kind: "token";
@@ -131,6 +132,12 @@ export interface LibraryIndexedEvent {
 export interface SessionExpiredEvent {
   provider: ProviderId;
   reason: string;
+}
+
+export interface BrowserAuthResult {
+  provider: ProviderId;
+  account: AccountDto | null;
+  error: string | null;
 }
 
 export const PROVIDER_META: Record<

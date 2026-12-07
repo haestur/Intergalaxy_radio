@@ -1,11 +1,13 @@
 //! YouTube Music Innertube (`youtubei/v1`) provider adapter.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use tracing::info;
 
 use crate::crypto::{save_credentials, SecretStore, StoredCredentials};
@@ -61,10 +63,44 @@ impl YtMusicProvider {
                 provider: ProviderId::Ytmusic,
             });
         }
+        let mut has_explicit_auth = false;
         for (k, v) in &creds.headers {
+            if k.eq_ignore_ascii_case("authorization") {
+                has_explicit_auth = true;
+            }
             builder = builder.header(k, v);
         }
+
+        if !has_explicit_auth && creds.access_token.is_none() {
+            if let Some(sapisid_hash) = Self::compute_sapisid_hash(&creds.headers) {
+                builder = builder
+                    .header("Authorization", sapisid_hash)
+                    .header("Origin", "https://music.youtube.com")
+                    .header("X-Origin", "https://music.youtube.com");
+            }
+        }
         Ok(builder)
+    }
+
+    /// Computes dynamic `SAPISIDHASH` Authorization header from a `Cookie` header.
+    fn compute_sapisid_hash(headers: &std::collections::HashMap<String, String>) -> Option<String> {
+        let cookie_header = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())?;
+
+        let sapisid = extract_cookie_value(cookie_header, "SAPISID")
+            .or_else(|| extract_cookie_value(cookie_header, "__Secure-3PAPISID"))
+            .or_else(|| extract_cookie_value(cookie_header, "__Secure-1PAPISID"))?;
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let input = format!("{ts} {sapisid} https://music.youtube.com");
+        let digest = Sha1::digest(input.as_bytes());
+        let hex_digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        Some(format!("SAPISIDHASH {ts}_{hex_digest}"))
     }
 
     fn innertube_context() -> Value {
@@ -409,4 +445,33 @@ struct YtmAdaptiveFormat {
     mime_type: String,
     bitrate: Option<u32>,
     url: Option<String>,
+}
+
+fn extract_cookie_value<'a>(cookie_header: &'a str, target_name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, value)) = trimmed.split_once('=') {
+            if name.trim() == target_name && !value.trim().is_empty() {
+                return Some(value.trim());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn computes_sapisid_hash_from_cookie_header() {
+        let headers = HashMap::from([(
+            "Cookie".to_owned(),
+            "VISITOR=abc; SAPISID=test_sapisid_value; SID=xyz".to_owned(),
+        )]);
+        let auth = YtMusicProvider::compute_sapisid_hash(&headers).expect("sapisid hash");
+        assert!(auth.starts_with("SAPISIDHASH "));
+        assert!(auth.contains('_'));
+    }
 }

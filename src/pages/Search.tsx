@@ -1,24 +1,24 @@
-import { createSignal, type Component } from "solid-js";
+import { createSignal, For, Show, type Component } from "solid-js";
+import { ProviderBadge } from "../components/ProviderBadge";
 import { TrackTable } from "../components/TrackTable";
 import { libraryState, runSearch } from "../stores/libraryStore";
 import { playerState } from "../stores/playerStore";
 
 export const SearchPage: Component = () => {
   const [query, setQuery] = createSignal("");
+  const [includeOnline, setIncludeOnline] = createSignal(true);
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault();
-    await runSearch(query(), false);
+    await runSearch(query(), includeOnline());
   };
 
   return (
-    <section class="flex flex-col gap-4">
+    <section class="flex flex-col gap-5">
       <header>
-        <h1 class="text-xl font-semibold text-text-primary">
-          Единый поиск
-        </h1>
+        <h1 class="text-xl font-semibold text-text-primary">Единый поиск</h1>
         <p class="text-sm text-text-secondary">
-          Локальный индекс FTS5 и агрегированный поиск по подключенным платформам
+          Локальный индекс FTS5 и параллельный поиск с дедупликацией по подключенным сервисам
         </p>
       </header>
 
@@ -26,29 +26,84 @@ export const SearchPage: Component = () => {
         onSubmit={(e) => {
           void handleSubmit(e);
         }}
-        class="flex gap-2"
+        class="flex flex-col gap-2"
       >
-        <input
-          type="search"
-          value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
-          placeholder="Трек, артист или ISRC..."
-          class="min-h-11 flex-1 rounded-lg border border-border-subtle bg-bg-surface px-3.5 text-sm text-text-primary placeholder:text-text-secondary focus:border-accent-primary focus:outline-none"
-        />
-        <button
-          type="submit"
-          class="min-h-11 rounded-lg bg-accent-primary px-5 text-sm font-medium text-white transition-opacity hover:opacity-90"
-        >
-          Найти
-        </button>
+        <div class="flex gap-2">
+          <input
+            type="search"
+            value={query()}
+            onInput={(e) => setQuery(e.currentTarget.value)}
+            placeholder="Трек, артист или ISRC..."
+            class="min-h-11 flex-1 rounded-lg border border-border-subtle bg-bg-surface px-3.5 text-sm text-text-primary placeholder:text-text-secondary focus:border-accent-primary focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={libraryState.isLoading}
+            class="min-h-11 rounded-lg bg-accent-primary px-5 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {libraryState.isLoading ? "Поиск..." : "Найти"}
+          </button>
+        </div>
+
+        <label class="flex min-h-9 w-fit cursor-pointer items-center gap-2 text-xs text-text-secondary">
+          <input
+            type="checkbox"
+            checked={includeOnline()}
+            onChange={(e) => setIncludeOnline(e.currentTarget.checked)}
+          />
+          Искать также онлайн по активным сервисам (с объединением дубликатов)
+        </label>
       </form>
 
-      <TrackTable
-        tracks={libraryState.searchResult.localTracks}
-        activeTrackId={playerState.currentTrack?.id ?? null}
-        activeProvider={playerState.activeProvider}
-        onPlayTrack={() => {}}
-      />
+      <Show when={libraryState.searchResult.artists.length > 0}>
+        <div class="flex flex-col gap-2">
+          <h2 class="text-xs font-medium uppercase tracking-wider text-text-secondary">
+            Найденные артисты
+          </h2>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            <For each={libraryState.searchResult.artists}>
+              {(artist) => (
+                <div class="flex items-center justify-between gap-2 rounded-xl border border-border-subtle bg-bg-surface px-3.5 py-2.5">
+                  <span class="truncate text-sm font-medium text-text-primary">
+                    {artist.name}
+                  </span>
+                  <div class="flex flex-wrap gap-1">
+                    <For each={artist.sources}>
+                      {(src) => <ProviderBadge provider={src.provider} />}
+                    </For>
+                  </div>
+                </div>
+              )}
+            </For>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={libraryState.searchResult.onlineTracks.length > 0}>
+        <div class="flex flex-col gap-2">
+          <h2 class="text-xs font-medium uppercase tracking-wider text-text-secondary">
+            Онлайн-результаты (объединено по ISRC и метаданным)
+          </h2>
+          <TrackTable
+            tracks={libraryState.searchResult.onlineTracks}
+            activeTrackId={playerState.currentTrack?.id ?? null}
+            activeProvider={playerState.activeProvider}
+            onPlayTrack={() => {}}
+          />
+        </div>
+      </Show>
+
+      <div class="flex flex-col gap-2">
+        <h2 class="text-xs font-medium uppercase tracking-wider text-text-secondary">
+          Локальная медиатека (FTS5)
+        </h2>
+        <TrackTable
+          tracks={libraryState.searchResult.localTracks}
+          activeTrackId={playerState.currentTrack?.id ?? null}
+          activeProvider={playerState.activeProvider}
+          onPlayTrack={() => {}}
+        />
+      </div>
     </section>
   );
 };

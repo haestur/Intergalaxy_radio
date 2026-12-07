@@ -130,7 +130,7 @@ impl MusicProvider for VkMusicProvider {
                 details: format!("secret save failed: {err}"),
             })?;
 
-        info!(provider = "vk", uid = %uid, "authenticated vk music account");
+        info!(provider = "vk", "authenticated vk music account");
         Ok(AccountProfile {
             external_user_id: uid,
             display_name,

@@ -1,3 +1,4 @@
+mod auth_browser;
 mod commands;
 mod error;
 mod os_media;
@@ -47,6 +48,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::provider_list_accounts,
             commands::provider_connect,
+            commands::provider_start_browser_auth,
             commands::provider_disconnect,
             commands::library_search,
             commands::library_get_liked_tracks,

@@ -8,10 +8,14 @@ use radio_core::models::{
     ProviderId, SearchResultDto,
 };
 use radio_core::player::PlayerController;
-use radio_core::providers::{connect_provider, disconnect_provider, ProviderRegistry};
+use radio_core::providers::{
+    connect_provider, disconnect_provider, list_accounts_decrypted, ProviderRegistry,
+};
+use radio_core::search::aggregated_search;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::auth_browser::start_browser_auth;
 use crate::error::AppError;
 
 /// Shared application state managed by Tauri.
@@ -26,7 +30,9 @@ pub struct AppState {
 pub async fn provider_list_accounts(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<AccountDto>, AppError> {
-    state.db.list_accounts().await.map_err(AppError::from)
+    list_accounts_decrypted(&state.db, state.secrets.as_ref())
+        .await
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -35,9 +41,25 @@ pub async fn provider_connect(
     provider: ProviderId,
     credentials: AuthPayload,
 ) -> Result<AccountDto, AppError> {
-    connect_provider(&state.db, &state.providers, provider, credentials)
-        .await
-        .map_err(AppError::from)
+    connect_provider(
+        &state.db,
+        state.secrets.as_ref(),
+        &state.providers,
+        provider,
+        credentials,
+    )
+    .await
+    .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn provider_start_browser_auth(
+    app: tauri::AppHandle,
+    provider: ProviderId,
+    client_id: Option<String>,
+    developer_jwt: Option<String>,
+) -> Result<(), AppError> {
+    start_browser_auth(app, provider, client_id, developer_jwt).await
 }
 
 #[tauri::command]
@@ -54,23 +76,11 @@ pub async fn provider_disconnect(
 pub async fn library_search(
     state: tauri::State<'_, AppState>,
     query: String,
-    _include_online: bool,
+    include_online: bool,
 ) -> Result<SearchResultDto, AppError> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Ok(SearchResultDto {
-            local_tracks: Vec::new(),
-            online_tracks: Vec::new(),
-            artists: Vec::new(),
-        });
-    }
-
-    let local_tracks = state.db.search_local_tracks(trimmed, 50).await?;
-    Ok(SearchResultDto {
-        local_tracks,
-        online_tracks: Vec::new(),
-        artists: Vec::new(),
-    })
+    aggregated_search(&state.db, &state.providers, &query, include_online)
+        .await
+        .map_err(AppError::from)
 }
 
 #[tauri::command]

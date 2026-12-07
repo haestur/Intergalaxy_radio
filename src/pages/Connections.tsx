@@ -1,10 +1,11 @@
-import { createSignal, For, Show, type Component } from "solid-js";
+import { createSignal, For, onCleanup, Show, type Component } from "solid-js";
 import { PROVIDER_META, type AuthPayload, type ProviderId } from "../api/types";
 import { ProviderBadge } from "../components/ProviderBadge";
 import {
   accountsState,
   connectAccount,
   disconnectAccount,
+  startBrowserSignIn,
 } from "../stores/accountsStore";
 
 const ALL_PROVIDERS: ReadonlyArray<{
@@ -12,42 +13,66 @@ const ALL_PROVIDERS: ReadonlyArray<{
   hint: string;
   supportsHeaders?: boolean;
 }> = [
-  { id: "yandex", hint: "OAuth-токен Яндекс ID" },
-  { id: "vk", hint: "OAuth-токен VK с правами audio" },
+  { id: "yandex", hint: "Вход через окно Яндекс ID или OAuth-токен" },
+  { id: "vk", hint: "Вход через окно VK ID или токен audio" },
   {
     id: "ytmusic",
-    hint: "OAuth-токен или Cookie/Authorization заголовки",
+    hint: "Вход через Google-окно (куки и подпись подтянутся сами)",
     supportsHeaders: true,
   },
-  { id: "spotify", hint: "OAuth-токен Spotify (Premium для Web Playback)" },
-  { id: "soundcloud", hint: "OAuth-токен SoundCloud" },
-  { id: "apple", hint: "Music User Token (и Developer JWT)" },
+  { id: "spotify", hint: "OAuth PKCE (укажите Client ID) или токен" },
+  { id: "soundcloud", hint: "Вход через окно SoundCloud или токен" },
+  { id: "apple", hint: "Вход через music.apple.com (+ Developer JWT)" },
 ];
 
 export const ConnectionsPage: Component = () => {
   const [editingProvider, setEditingProvider] =
     createSignal<ProviderId | null>(null);
+  const [manualMode, setManualMode] = createSignal(false);
   const [tokenInput, setTokenInput] = createSignal("");
   const [secondaryTokenInput, setSecondaryTokenInput] = createSignal("");
+  const [clientIdInput, setClientIdInput] = createSignal("");
   const [headersInput, setHeadersInput] = createSignal("");
   const [useHeadersMode, setUseHeadersMode] = createSignal(false);
+
+  const clearSecretsInState = () => {
+    setTokenInput("");
+    setSecondaryTokenInput("");
+    setHeadersInput("");
+  };
+
+  onCleanup(() => {
+    clearSecretsInState();
+  });
 
   const findAccount = (provider: ProviderId) =>
     accountsState.accounts.find((acc) => acc.provider === provider);
 
-  const openConnectForm = (provider: ProviderId) => {
+  const openPanel = (provider: ProviderId, manual: boolean) => {
     setEditingProvider(provider);
-    setTokenInput("");
-    setSecondaryTokenInput("");
-    setHeadersInput("");
+    setManualMode(manual);
+    clearSecretsInState();
+    setClientIdInput("");
     setUseHeadersMode(false);
   };
 
-  const closeConnectForm = () => {
+  const closePanel = () => {
     setEditingProvider(null);
-    setTokenInput("");
-    setSecondaryTokenInput("");
-    setHeadersInput("");
+    clearSecretsInState();
+    setClientIdInput("");
+  };
+
+  const handleBrowserLogin = async (provider: ProviderId) => {
+    if (provider === "spotify" || provider === "apple") {
+      if (editingProvider() !== provider || manualMode()) {
+        openPanel(provider, false);
+        return;
+      }
+    }
+    const clientId = clientIdInput().trim() || null;
+    const devJwt = secondaryTokenInput().trim() || null;
+    await startBrowserSignIn(provider, clientId, devJwt);
+    clearSecretsInState();
   };
 
   const parseHeaders = (raw: string): Record<string, string> => {
@@ -65,7 +90,10 @@ export const ConnectionsPage: Component = () => {
     return result;
   };
 
-  const submitConnect = async (provider: ProviderId, event: SubmitEvent) => {
+  const submitManualConnect = async (
+    provider: ProviderId,
+    event: SubmitEvent,
+  ) => {
     event.preventDefault();
     let payload: AuthPayload;
     if (useHeadersMode()) {
@@ -84,8 +112,9 @@ export const ConnectionsPage: Component = () => {
     }
 
     const connected = await connectAccount(provider, payload);
+    clearSecretsInState();
     if (connected) {
-      closeConnectForm();
+      closePanel();
     }
   };
 
@@ -94,7 +123,7 @@ export const ConnectionsPage: Component = () => {
       <header>
         <h1 class="text-xl font-semibold text-text-primary">Подключения</h1>
         <p class="text-sm text-text-secondary">
-          Управление 6 стриминговыми платформами. Секреты сохраняются только в системном Keyring / Keystore.
+          Войдите через встроенное инкогнито-окно браузера — все токены и персональные данные шифруются (ChaCha20-Poly1305) и хранятся в системном Keyring.
         </p>
       </header>
 
@@ -137,10 +166,63 @@ export const ConnectionsPage: Component = () => {
                   />
                 </div>
 
-                <Show when={isEditing()}>
+                {/* Browser auth parameter prompt for Spotify (Client ID) / Apple (Developer JWT) */}
+                <Show when={isEditing() && !manualMode()}>
+                  <div class="flex flex-col gap-2 border-t border-border-subtle pt-3">
+                    <Show when={entry.id === "spotify"}>
+                      <input
+                        type="text"
+                        autocomplete="off"
+                        value={clientIdInput()}
+                        onInput={(e) => setClientIdInput(e.currentTarget.value)}
+                        placeholder="Spotify Client ID"
+                        class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-primary placeholder:text-text-secondary focus:border-accent-primary focus:outline-none"
+                      />
+                    </Show>
+                    <Show when={entry.id === "apple"}>
+                      <input
+                        type="password"
+                        autocomplete="off"
+                        value={secondaryTokenInput()}
+                        onInput={(e) =>
+                          setSecondaryTokenInput(e.currentTarget.value)
+                        }
+                        placeholder="Apple Developer JWT (опционально)"
+                        class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-primary placeholder:text-text-secondary focus:border-accent-primary focus:outline-none"
+                      />
+                    </Show>
+                    <div class="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy()}
+                        onClick={() => {
+                          void startBrowserSignIn(
+                            entry.id,
+                            clientIdInput().trim() || null,
+                            secondaryTokenInput().trim() || null,
+                          );
+                          clearSecretsInState();
+                        }}
+                        class="min-h-11 flex-1 rounded-lg bg-accent-primary px-3 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                      >
+                        {isBusy() ? "Ожидание входа..." : "Открыть окно входа"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={closePanel}
+                        class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-secondary hover:bg-bg-hover"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  </div>
+                </Show>
+
+                {/* Manual fallback form */}
+                <Show when={isEditing() && manualMode()}>
                   <form
                     onSubmit={(e) => {
-                      void submitConnect(entry.id, e);
+                      void submitManualConnect(entry.id, e);
                     }}
                     class="flex flex-col gap-2 border-t border-border-subtle pt-3"
                   >
@@ -207,7 +289,7 @@ export const ConnectionsPage: Component = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={closeConnectForm}
+                        onClick={closePanel}
                         class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-secondary hover:bg-bg-hover"
                       >
                         Отмена
@@ -216,7 +298,7 @@ export const ConnectionsPage: Component = () => {
                   </form>
                 </Show>
 
-                <div class="flex items-center justify-between border-t border-border-subtle pt-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
                   <span
                     class={`font-mono text-xs ${
                       isExpired()
@@ -231,26 +313,27 @@ export const ConnectionsPage: Component = () => {
                       : (account()?.status ?? "disconnected")}
                   </span>
 
-                  <Show
-                    when={account()}
-                    fallback={
-                      <button
-                        type="button"
-                        onClick={() => openConnectForm(entry.id)}
-                        class="min-h-11 rounded-lg border border-accent-primary/50 bg-accent-primary/15 px-3 text-xs font-medium text-text-primary transition-colors hover:bg-accent-primary/25"
-                      >
-                        Подключить
-                      </button>
-                    }
-                  >
-                    <div class="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openConnectForm(entry.id)}
-                        class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-                      >
-                        Обновить
-                      </button>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isBusy()}
+                      onClick={() => {
+                        void handleBrowserLogin(entry.id);
+                      }}
+                      class="min-h-11 rounded-lg border border-accent-primary/50 bg-accent-primary/15 px-3 text-xs font-medium text-text-primary transition-colors hover:bg-accent-primary/25 disabled:opacity-50"
+                    >
+                      {isBusy() ? "Вход..." : "Войти через браузер"}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openPanel(entry.id, true)}
+                      class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-2.5 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                    >
+                      Токен
+                    </button>
+
+                    <Show when={account()}>
                       <button
                         type="button"
                         disabled={isBusy()}
@@ -261,8 +344,8 @@ export const ConnectionsPage: Component = () => {
                       >
                         Отключить
                       </button>
-                    </div>
-                  </Show>
+                    </Show>
+                  </div>
                 </div>
               </article>
             );

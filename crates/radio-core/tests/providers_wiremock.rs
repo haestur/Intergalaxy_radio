@@ -13,7 +13,7 @@ use radio_core::providers::vk::VkMusicProvider;
 use radio_core::providers::yandex::YandexMusicProvider;
 use radio_core::providers::ytmusic::YtMusicProvider;
 use radio_core::providers::{
-    connect_provider, disconnect_provider, MusicProvider, ProviderRegistry,
+    connect_provider, disconnect_provider, list_accounts_decrypted, MusicProvider, ProviderRegistry,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -235,6 +235,7 @@ async fn yandex_connect_disconnect_and_best_stream() {
 
     let account = connect_provider(
         &db,
+        secrets.as_ref(),
         &registry,
         ProviderId::Yandex,
         AuthPayload::Token {
@@ -245,6 +246,21 @@ async fn yandex_connect_disconnect_and_best_stream() {
     .await
     .expect("connect provider");
     assert_eq!(account.display_name.as_deref(), Some("Космонавт"));
+
+    // Raw SQLite row must never contain plaintext display_name.
+    let raw_accounts = db.list_accounts().await.expect("raw list");
+    assert_eq!(raw_accounts.len(), 1);
+    let raw_name = raw_accounts[0].display_name.as_deref().unwrap_or("");
+    assert!(raw_name.starts_with("enc:v1:"));
+    assert!(!raw_name.contains("Космонавт"));
+
+    let decrypted_accounts = list_accounts_decrypted(&db, secrets.as_ref())
+        .await
+        .expect("decrypted list");
+    assert_eq!(
+        decrypted_accounts[0].display_name.as_deref(),
+        Some("Космонавт")
+    );
     assert!(load_credentials(secrets.as_ref(), ProviderId::Yandex)
         .await
         .expect("load")

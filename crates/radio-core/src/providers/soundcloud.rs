@@ -91,7 +91,7 @@ impl MusicProvider for SoundCloudProvider {
                 details: format!("secret save failed: {err}"),
             })?;
 
-        info!(provider = "soundcloud", uid = %uid, "authenticated soundcloud account");
+        info!(provider = "soundcloud", "authenticated soundcloud account");
         Ok(AccountProfile {
             external_user_id: uid,
             display_name: Some(profile.username),

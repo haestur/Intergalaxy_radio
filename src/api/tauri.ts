@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AccountDto,
   AuthPayload,
+  BrowserAuthResult,
   CanonicalArtist,
   CanonicalTrack,
   LibraryIndexedEvent,
@@ -34,6 +35,18 @@ export const tauriApi = {
   async disconnectProvider(provider: ProviderId): Promise<void> {
     if (!hasTauriRuntime()) return;
     return invoke<void>("provider_disconnect", { provider });
+  },
+
+  async startBrowserAuth(
+    provider: ProviderId,
+    clientId: string | null = null,
+    developerJwt: string | null = null,
+  ): Promise<void> {
+    return invoke<void>("provider_start_browser_auth", {
+      provider,
+      clientId,
+      developerJwt,
+    });
   },
 
   async searchLibrary(query: string, includeOnline: boolean): Promise<SearchResultDto> {
@@ -114,6 +127,15 @@ export const tauriApi = {
   ): Promise<UnlistenFn> {
     if (!hasTauriRuntime()) return () => {};
     return listen<SessionExpiredEvent>("auth://session-expired", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onBrowserAuthCompleted(
+    handler: (payload: BrowserAuthResult) => void,
+  ): Promise<UnlistenFn> {
+    if (!hasTauriRuntime()) return () => {};
+    return listen<BrowserAuthResult>("auth://browser-completed", (event) => {
       handler(event.payload);
     });
   },

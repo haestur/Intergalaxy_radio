@@ -137,9 +137,14 @@ pub enum AuthPayload {
         /// Authorization code returned by OAuth callback.
         code: String,
         /// PKCE verifier if used.
+        #[serde(default)]
         code_verifier: Option<String>,
         /// Redirect URI used in the authorization request.
+        #[serde(default)]
         redirect_uri: Option<String>,
+        /// OAuth client ID used in PKCE token exchange.
+        #[serde(default)]
+        client_id: Option<String>,
     },
     /// Direct access token (and optional refresh token).
     Token {
@@ -158,11 +163,16 @@ pub enum AuthPayload {
 impl fmt::Debug for AuthPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OAuthCode { redirect_uri, .. } => f
+            Self::OAuthCode {
+                redirect_uri,
+                client_id,
+                ..
+            } => f
                 .debug_struct("OAuthCode")
                 .field("code", &"[REDACTED]")
                 .field("code_verifier", &"[REDACTED]")
                 .field("redirect_uri", redirect_uri)
+                .field("has_client_id", &client_id.is_some())
                 .finish(),
             Self::Token { refresh_token, .. } => f
                 .debug_struct("Token")

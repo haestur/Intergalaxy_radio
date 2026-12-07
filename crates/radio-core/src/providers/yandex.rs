@@ -101,7 +101,7 @@ impl MusicProvider for YandexMusicProvider {
                 details: format!("secret save failed: {err}"),
             })?;
 
-        info!(provider = "yandex", uid = %uid, "authenticated yandex music account");
+        info!(provider = "yandex", "authenticated yandex music account");
         Ok(AccountProfile {
             external_user_id: uid,
             display_name,

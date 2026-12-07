@@ -1,0 +1,490 @@
+//! Browser-based and OAuth PKCE authentication helpers for desktop and mobile.
+
+use radio_core::models::{AccountDto, ProviderId};
+use serde::Serialize;
+
+#[cfg(desktop)]
+use std::collections::HashMap;
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(desktop)]
+use std::sync::Arc;
+#[cfg(desktop)]
+use std::time::Duration;
+
+#[cfg(desktop)]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(desktop)]
+use base64::Engine;
+#[cfg(desktop)]
+use radio_core::models::AuthPayload;
+#[cfg(desktop)]
+use radio_core::providers::connect_provider;
+#[cfg(desktop)]
+use sha2::{Digest, Sha256};
+#[cfg(desktop)]
+use tauri::webview::PageLoadEvent;
+#[cfg(desktop)]
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(desktop)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(desktop)]
+use tokio::net::TcpListener;
+#[cfg(desktop)]
+use url::Url;
+
+#[cfg(desktop)]
+use crate::commands::AppState;
+use crate::error::AppError;
+
+#[cfg(desktop)]
+const DEFAULT_YANDEX_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
+#[cfg(desktop)]
+const DEFAULT_VK_CLIENT_ID: &str = "6287487";
+
+/// Event payload emitted on `auth://browser-completed` once browser login finishes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserAuthResult {
+    pub provider: ProviderId,
+    pub account: Option<AccountDto>,
+    pub error: Option<String>,
+}
+
+/// Starts an interactive browser/WebView sign-in flow for the selected provider.
+#[cfg(desktop)]
+pub async fn start_browser_auth(
+    app: tauri::AppHandle,
+    provider: ProviderId,
+    client_id: Option<String>,
+    developer_jwt: Option<String>,
+) -> Result<(), AppError> {
+    let clean_client_id = client_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let clean_dev_jwt = developer_jwt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if provider == ProviderId::Spotify {
+        let cid = clean_client_id
+            .ok_or_else(|| {
+                AppError::new(
+                    "VALIDATION_ERROR",
+                    "Для Spotify OAuth PKCE укажите Client ID вашего приложения Spotify Developer",
+                    Some(ProviderId::Spotify),
+                )
+            })?
+            .to_owned();
+        return start_spotify_pkce_auth(app, cid).await;
+    }
+
+    let login_url = match provider {
+        ProviderId::Yandex => {
+            let cid = clean_client_id.unwrap_or(DEFAULT_YANDEX_CLIENT_ID);
+            format!(
+                "https://oauth.yandex.ru/authorize?response_type=token&client_id={cid}&force_confirm=yes"
+            )
+        }
+        ProviderId::Vk => {
+            let cid = clean_client_id.unwrap_or(DEFAULT_VK_CLIENT_ID);
+            format!(
+                "https://oauth.vk.com/authorize?client_id={cid}&scope=audio,offline&redirect_uri=https://oauth.vk.com/blank.html&display=page&response_type=token&v=5.199"
+            )
+        }
+        ProviderId::Ytmusic => "https://music.youtube.com".to_owned(),
+        ProviderId::Soundcloud => "https://soundcloud.com/signin".to_owned(),
+        ProviderId::Apple => "https://music.apple.com".to_owned(),
+        ProviderId::Spotify => unreachable!(),
+    };
+
+    let parsed_url = Url::parse(&login_url).map_err(|err| {
+        AppError::new(
+            "VALIDATION_ERROR",
+            format!("некорректный URL авторизации: {err}"),
+            Some(provider),
+        )
+    })?;
+
+    let window_label = format!("auth-{}", provider.as_str());
+    if let Some(existing) = app.get_webview_window(&window_label) {
+        let _ = existing.close();
+    }
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let app_for_nav = app.clone();
+    let label_for_nav = window_label.clone();
+    let completed_for_nav = Arc::clone(&completed);
+
+    let app_for_load = app.clone();
+    let label_for_load = window_label.clone();
+    let completed_for_load = Arc::clone(&completed);
+    let dev_jwt_for_load = clean_dev_jwt.clone();
+
+    let title = format!("Вход — {}", provider_title(provider));
+
+    WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url))
+        .title(title)
+        .inner_size(520.0, 720.0)
+        .incognito(true)
+        .on_navigation(move |url| {
+            if matches!(provider, ProviderId::Yandex | ProviderId::Vk) {
+                if let Some(token) = extract_oauth_token_from_url(url) {
+                    if !completed_for_nav.swap(true, Ordering::SeqCst) {
+                        let app_handle = app_for_nav.clone();
+                        let label = label_for_nav.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(win) = app_handle.get_webview_window(&label) {
+                                let _ = win.close();
+                            }
+                            complete_auth(
+                                &app_handle,
+                                provider,
+                                AuthPayload::Token {
+                                    access_token: token,
+                                    refresh_token: None,
+                                },
+                            )
+                            .await;
+                        });
+                    }
+                    return false;
+                }
+            }
+            true
+        })
+        .on_page_load(move |window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
+            let url = payload.url();
+
+            if matches!(provider, ProviderId::Yandex | ProviderId::Vk) {
+                if let Some(token) = extract_oauth_token_from_url(url) {
+                    if !completed_for_load.swap(true, Ordering::SeqCst) {
+                        let app_handle = app_for_load.clone();
+                        let label = label_for_load.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(win) = app_handle.get_webview_window(&label) {
+                                let _ = win.close();
+                            }
+                            complete_auth(
+                                &app_handle,
+                                provider,
+                                AuthPayload::Token {
+                                    access_token: token,
+                                    refresh_token: None,
+                                },
+                            )
+                            .await;
+                        });
+                    }
+                    return;
+                }
+            }
+
+            let maybe_payload = match provider {
+                ProviderId::Ytmusic => {
+                    if url.host_str().is_some_and(|h| h.ends_with("youtube.com")) {
+                        extract_ytmusic_headers(&window)
+                    } else {
+                        None
+                    }
+                }
+                ProviderId::Soundcloud => {
+                    if url
+                        .host_str()
+                        .is_some_and(|h| h.ends_with("soundcloud.com"))
+                    {
+                        extract_cookie_token(&window, url, "oauth_token").map(|tok| {
+                            AuthPayload::Token {
+                                access_token: tok,
+                                refresh_token: None,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ProviderId::Apple => {
+                    if url.host_str().is_some_and(|h| h.ends_with("apple.com")) {
+                        extract_cookie_token(&window, url, "media-user-token").map(|tok| {
+                            AuthPayload::Token {
+                                access_token: tok,
+                                refresh_token: dev_jwt_for_load.clone(),
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ProviderId::Yandex | ProviderId::Vk | ProviderId::Spotify => None,
+            };
+
+            if let Some(auth_payload) = maybe_payload {
+                if !completed_for_load.swap(true, Ordering::SeqCst) {
+                    let app_handle = app_for_load.clone();
+                    let label = label_for_load.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(win) = app_handle.get_webview_window(&label) {
+                            let _ = win.close();
+                        }
+                        complete_auth(&app_handle, provider, auth_payload).await;
+                    });
+                }
+            }
+        })
+        .build()
+        .map_err(|err| {
+            AppError::new(
+                "WINDOW_ERROR",
+                format!("не удалось открыть окно авторизации: {err}"),
+                Some(provider),
+            )
+        })?;
+
+    Ok(())
+}
+
+#[cfg(not(desktop))]
+pub async fn start_browser_auth(
+    _app: tauri::AppHandle,
+    provider: ProviderId,
+    _client_id: Option<String>,
+    _developer_jwt: Option<String>,
+) -> Result<(), AppError> {
+    Err(AppError::new(
+        "UNSUPPORTED_PLATFORM",
+        "Встроенное окно авторизации доступно на Desktop; на Android используйте ручной ввод токена",
+        Some(provider),
+    ))
+}
+
+#[cfg(desktop)]
+async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Result<(), AppError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
+        AppError::new(
+            "NETWORK_ERROR",
+            format!("не удалось запустить локальный OAuth сервер: {err}"),
+            Some(ProviderId::Spotify),
+        )
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| AppError::new("NETWORK_ERROR", err.to_string(), Some(ProviderId::Spotify)))?
+        .port();
+
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let code_verifier = generate_random_urlsafe(48)
+        .map_err(|err| AppError::new("CRYPTO_ERROR", err, Some(ProviderId::Spotify)))?;
+    let state_token = generate_random_urlsafe(24)
+        .map_err(|err| AppError::new("CRYPTO_ERROR", err, Some(ProviderId::Spotify)))?;
+    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
+
+    let mut auth_url = Url::parse("https://accounts.spotify.com/authorize").map_err(|err| {
+        AppError::new("VALIDATION_ERROR", err.to_string(), Some(ProviderId::Spotify))
+    })?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair(
+            "scope",
+            "user-read-private user-library-read user-library-modify user-follow-read user-follow-modify streaming",
+        )
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("state", &state_token)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("code_challenge", &code_challenge);
+
+    let window_label = "auth-spotify".to_owned();
+    if let Some(existing) = app.get_webview_window(&window_label) {
+        let _ = existing.close();
+    }
+
+    WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(auth_url))
+        .title("Вход — Spotify")
+        .inner_size(520.0, 720.0)
+        .incognito(true)
+        .build()
+        .map_err(|err| {
+            AppError::new(
+                "WINDOW_ERROR",
+                format!("не удалось открыть окно Spotify OAuth: {err}"),
+                Some(ProviderId::Spotify),
+            )
+        })?;
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let accept_res = tokio::time::timeout(Duration::from_secs(180), listener.accept()).await;
+        let result = match accept_res {
+            Ok(Ok((mut stream, _))) => {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let target_path = first_line.split_whitespace().nth(1).unwrap_or("");
+
+                let response_html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body style='background:#0D0F14;color:#F1F5F9;font-family:sans-serif;padding:40px'><h2>Авторизация завершена</h2><p>Можно вернуться в «Межгалактическое радио».</p></body></html>";
+                let _ = stream.write_all(response_html.as_bytes()).await;
+
+                if let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target_path}")) {
+                    let mut code_opt = None;
+                    let mut got_state = None;
+                    for (k, v) in parsed.query_pairs() {
+                        if k == "code" {
+                            code_opt = Some(v.into_owned());
+                        } else if k == "state" {
+                            got_state = Some(v.into_owned());
+                        }
+                    }
+                    if got_state.as_deref() == Some(state_token.as_str()) {
+                        code_opt.ok_or_else(|| "Spotify не вернул код авторизации".to_owned())
+                    } else {
+                        Err("Несовпадение OAuth state".to_owned())
+                    }
+                } else {
+                    Err("Некорректный callback от Spotify".to_owned())
+                }
+            }
+            Ok(Err(err)) => Err(format!("Ошибка локального callback-сервера: {err}")),
+            Err(_) => Err("Время ожидания входа Spotify истекло".to_owned()),
+        };
+
+        if let Some(win) = app_handle.get_webview_window(&window_label) {
+            let _ = win.close();
+        }
+
+        match result {
+            Ok(code) => {
+                complete_auth(
+                    &app_handle,
+                    ProviderId::Spotify,
+                    AuthPayload::OAuthCode {
+                        code,
+                        code_verifier: Some(code_verifier),
+                        redirect_uri: Some(redirect_uri),
+                        client_id: Some(client_id),
+                    },
+                )
+                .await;
+            }
+            Err(err_msg) => {
+                let _ = app_handle.emit(
+                    "auth://browser-completed",
+                    BrowserAuthResult {
+                        provider: ProviderId::Spotify,
+                        account: None,
+                        error: Some(err_msg),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg(desktop)]
+async fn complete_auth(app: &tauri::AppHandle, provider: ProviderId, payload: AuthPayload) {
+    let state = app.state::<AppState>();
+    let outcome = connect_provider(
+        &state.db,
+        state.secrets.as_ref(),
+        &state.providers,
+        provider,
+        payload,
+    )
+    .await;
+
+    let event_payload = match outcome {
+        Ok(account) => BrowserAuthResult {
+            provider,
+            account: Some(account),
+            error: None,
+        },
+        Err(err) => BrowserAuthResult {
+            provider,
+            account: None,
+            error: Some(err.to_string()),
+        },
+    };
+    let _ = app.emit("auth://browser-completed", event_payload);
+}
+
+#[cfg(desktop)]
+fn extract_oauth_token_from_url(url: &Url) -> Option<String> {
+    if let Some(frag) = url.fragment() {
+        for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
+            if k == "access_token" && !v.trim().is_empty() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    for (k, v) in url.query_pairs() {
+        if k == "access_token" && !v.trim().is_empty() {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+#[cfg(desktop)]
+fn extract_cookie_token(
+    window: &tauri::WebviewWindow,
+    url: &Url,
+    cookie_name: &str,
+) -> Option<String> {
+    let cookies = window.cookies_for_url(url.clone()).ok()?;
+    cookies
+        .into_iter()
+        .find(|c| c.name() == cookie_name && !c.value().trim().is_empty())
+        .map(|c| c.value().to_owned())
+}
+
+#[cfg(desktop)]
+fn extract_ytmusic_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
+    let ytm_url = Url::parse("https://music.youtube.com").ok()?;
+    let cookies = window.cookies_for_url(ytm_url).ok()?;
+    let has_sapisid = cookies.iter().any(|c| {
+        (c.name() == "SAPISID" || c.name() == "__Secure-3PAPISID") && !c.value().trim().is_empty()
+    });
+    if !has_sapisid {
+        return None;
+    }
+
+    let cookie_header = cookies
+        .into_iter()
+        .map(|c| format!("{}={}", c.name(), c.value()))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let headers = HashMap::from([
+        ("Cookie".to_owned(), cookie_header),
+        ("X-Goog-AuthUser".to_owned(), "0".to_owned()),
+        ("Origin".to_owned(), "https://music.youtube.com".to_owned()),
+    ]);
+
+    Some(AuthPayload::SessionHeaders { headers })
+}
+
+#[cfg(desktop)]
+fn generate_random_urlsafe(byte_len: usize) -> Result<String, String> {
+    let mut bytes = vec![0u8; byte_len];
+    getrandom::getrandom(&mut bytes).map_err(|err| format!("RNG error: {err}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[cfg(desktop)]
+fn provider_title(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Yandex => "Яндекс Музыка",
+        ProviderId::Vk => "VK Музыка",
+        ProviderId::Ytmusic => "YouTube Music",
+        ProviderId::Spotify => "Spotify",
+        ProviderId::Soundcloud => "SoundCloud",
+        ProviderId::Apple => "Apple Music",
+    }
+}

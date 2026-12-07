@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::crypto::{clear_credentials, SecretStore};
+use crate::crypto::{clear_credentials, MasterCipher, SecretStore};
 use crate::db::Database;
 use crate::error::{CoreError, ProviderError};
 use crate::models::{
@@ -106,11 +106,18 @@ impl ProviderRegistry {
     pub fn get(&self, id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
         self.providers.get(&id).cloned()
     }
+    /// Returns all registered provider IDs.
+    #[must_use]
+    pub fn list_ids(&self) -> Vec<ProviderId> {
+        self.providers.keys().copied().collect()
+    }
 }
 
-/// Authenticates a provider, persists its secret credentials, and records the account in SQLite.
+/// Authenticates a provider, persists encrypted credentials in [`SecretStore`],
+/// and records the account in SQLite with AEAD-encrypted `display_name`.
 pub async fn connect_provider(
     db: &Database,
+    secrets: &dyn SecretStore,
     registry: &ProviderRegistry,
     provider_id: ProviderId,
     payload: AuthPayload,
@@ -123,18 +130,45 @@ pub async fn connect_provider(
         })?;
 
     let profile = provider.authenticate(payload).await?;
+    let cipher = MasterCipher::load_or_init(secrets).await?;
+    let encrypted_name = profile
+        .display_name
+        .as_deref()
+        .map(|name| cipher.encrypt_str(name))
+        .transpose()?;
+
     let account_id = Uuid::new_v4().to_string();
-    let account = db
+    let mut account = db
         .upsert_account(
             &account_id,
             provider_id,
-            profile.display_name.as_deref(),
+            encrypted_name.as_deref(),
             AccountStatus::Active,
             None,
         )
         .await?;
 
+    account.display_name = profile.display_name;
     Ok(account)
+}
+
+/// Lists accounts from SQLite and decrypts `display_name` via [`MasterCipher`].
+pub async fn list_accounts_decrypted(
+    db: &Database,
+    secrets: &dyn SecretStore,
+) -> Result<Vec<AccountDto>, CoreError> {
+    let mut accounts = db.list_accounts().await?;
+    if accounts.is_empty() {
+        return Ok(accounts);
+    }
+
+    let cipher = MasterCipher::load_or_init(secrets).await?;
+    for acc in &mut accounts {
+        if let Some(enc_name) = acc.display_name.as_deref() {
+            acc.display_name = Some(cipher.decrypt_str(enc_name)?);
+        }
+    }
+    Ok(accounts)
 }
 
 /// Clears stored credentials from [`SecretStore`] and removes the account from SQLite.

@@ -79,6 +79,35 @@ mod desktop {
             .await
             .map_err(|e| StorageError::SecretStore(format!("keyring task join failed: {e}")))?
         }
+
+        async fn get_app_secret(&self, key: &str) -> Result<Option<String>, StorageError> {
+            let account = format!("app:{key}");
+            tokio::task::spawn_blocking(move || {
+                let entry = Entry::new(SERVICE_NAME, &account)
+                    .map_err(|e| StorageError::SecretStore(e.to_string()))?;
+                match entry.get_password() {
+                    Ok(value) => Ok(Some(value)),
+                    Err(KeyringError::NoEntry) => Ok(None),
+                    Err(err) => Err(StorageError::SecretStore(err.to_string())),
+                }
+            })
+            .await
+            .map_err(|e| StorageError::SecretStore(format!("keyring task join failed: {e}")))?
+        }
+
+        async fn set_app_secret(&self, key: &str, value: &str) -> Result<(), StorageError> {
+            let account = format!("app:{key}");
+            let value_owned = value.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let entry = Entry::new(SERVICE_NAME, &account)
+                    .map_err(|e| StorageError::SecretStore(e.to_string()))?;
+                entry
+                    .set_password(&value_owned)
+                    .map_err(|e| StorageError::SecretStore(e.to_string()))
+            })
+            .await
+            .map_err(|e| StorageError::SecretStore(format!("keyring task join failed: {e}")))?
+        }
     }
 }
 

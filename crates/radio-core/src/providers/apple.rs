@@ -121,7 +121,7 @@ impl MusicProvider for AppleMusicProvider {
                 details: format!("secret save failed: {err}"),
             })?;
 
-        info!(provider = "apple", storefront = %storefront_id, "authenticated apple music");
+        info!(provider = "apple", "authenticated apple music");
         Ok(AccountProfile {
             external_user_id: storefront_id.clone(),
             display_name: Some(format!("Apple Music ({storefront_id})")),
