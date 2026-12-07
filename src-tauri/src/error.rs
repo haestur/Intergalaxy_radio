@@ -13,7 +13,11 @@ pub struct AppError {
 
 impl AppError {
     #[must_use]
-    pub fn new(code: impl Into<String>, message: impl Into<String>, provider: Option<ProviderId>) -> Self {
+    pub fn new(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        provider: Option<ProviderId>,
+    ) -> Self {
         Self {
             code: code.into(),
             message: message.into(),

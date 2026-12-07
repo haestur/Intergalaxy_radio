@@ -9,8 +9,8 @@ use sqlx::{FromRow, SqlitePool};
 
 use crate::error::StorageError;
 use crate::models::{
-    AccountDto, AccountStatus, ArtistSourceInfo, ArtistSyncStatus, CanonicalArtist,
-    CanonicalTrack, PlaylistDto, ProviderId, TrackSourceInfo,
+    AccountDto, AccountStatus, ArtistSourceInfo, ArtistSyncStatus, CanonicalArtist, CanonicalTrack,
+    PlaylistDto, ProviderId, TrackSourceInfo,
 };
 
 /// Embedded SQLx migrations from `crates/radio-core/src/db/migrations`.
@@ -287,7 +287,10 @@ impl Database {
         })
     }
 
-    async fn hydrate_tracks(&self, rows: Vec<TrackRow>) -> Result<Vec<CanonicalTrack>, StorageError> {
+    async fn hydrate_tracks(
+        &self,
+        rows: Vec<TrackRow>,
+    ) -> Result<Vec<CanonicalTrack>, StorageError> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
