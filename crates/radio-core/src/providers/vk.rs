@@ -1,4 +1,4 @@
-//! VK Music (`api.vk.com/method` and `m.vk.com/audio` web session) provider adapter.
+//! VK Music (`api.vk.com/method`, `login.vk.com`, and `m.vk.com/audio`) provider adapter.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::crypto::{save_credentials, SecretStore, StoredCredentials};
 use crate::error::ProviderError;
@@ -23,8 +23,14 @@ use super::MusicProvider;
 
 const DEFAULT_API_BASE: &str = "https://api.vk.com/method";
 const DEFAULT_WEB_BASE: &str = "https://m.vk.com";
+const DEFAULT_LOGIN_BASE: &str = "https://login.vk.com";
 const VK_API_VERSION: &str = "5.199";
+const VK_WEB_APP_ID: &str = "6287487";
 const KATE_UA: &str = "KateMobileAndroid/56.1 lite-494 (Android 5.1.1; SDK 22; x86; unknown; en)";
+const BROWSER_UA: &str = concat!(
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ",
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+);
 const MOBILE_WEB_UA: &str = concat!(
     "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ",
     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -36,34 +42,42 @@ pub struct VkMusicProvider {
     secrets: Arc<dyn SecretStore>,
     api_base: String,
     web_base: String,
+    login_base: String,
 }
 
 impl VkMusicProvider {
-    /// Creates a production [`VkMusicProvider`] pointing to `api.vk.com/method` and `m.vk.com`.
+    /// Creates a production [`VkMusicProvider`].
     pub fn new(secrets: Arc<dyn SecretStore>) -> Result<Self, ProviderError> {
-        Self::with_base_urls(secrets, DEFAULT_API_BASE, DEFAULT_WEB_BASE)
+        Self::with_all_base_urls(
+            secrets,
+            DEFAULT_API_BASE,
+            DEFAULT_WEB_BASE,
+            DEFAULT_LOGIN_BASE,
+        )
     }
 
-    /// Creates a [`VkMusicProvider`] with a custom API base URL (for `wiremock` tests).
+    /// Creates a [`VkMusicProvider`] with a custom base URL (for `wiremock` tests).
     pub fn with_base_url(
         secrets: Arc<dyn SecretStore>,
         api_base: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         let base = api_base.into();
-        Self::with_base_urls(secrets, base.clone(), base)
+        Self::with_all_base_urls(secrets, base.clone(), base.clone(), base)
     }
 
-    /// Creates a [`VkMusicProvider`] with custom API and web base URLs.
-    pub fn with_base_urls(
+    /// Creates a [`VkMusicProvider`] with custom API, web, and login base URLs.
+    pub fn with_all_base_urls(
         secrets: Arc<dyn SecretStore>,
         api_base: impl Into<String>,
         web_base: impl Into<String>,
+        login_base: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: build_http_client()?,
             secrets,
             api_base: api_base.into(),
             web_base: web_base.into(),
+            login_base: login_base.into(),
         })
     }
 
@@ -71,6 +85,7 @@ impl VkMusicProvider {
         &self,
         method: &str,
         token: &str,
+        use_browser_ua: bool,
         extra_params: &[(&str, &str)],
     ) -> Result<T, ProviderError> {
         let mut url = join_url(ProviderId::Vk, &self.api_base, method)?;
@@ -82,12 +97,8 @@ impl VkMusicProvider {
                 pairs.append_pair(k, v);
             }
         }
-        let resp = self
-            .client
-            .get(url)
-            .header("User-Agent", KATE_UA)
-            .send()
-            .await?;
+        let ua = if use_browser_ua { BROWSER_UA } else { KATE_UA };
+        let resp = self.client.get(url).header("User-Agent", ua).send().await?;
         let env: VkEnvelope<T> = decode_json(ProviderId::Vk, resp).await?;
         if let Some(err) = env.error {
             if err.error_code == 5 || err.error_code == 1117 {
@@ -112,6 +123,71 @@ impl VkMusicProvider {
         })
     }
 
+    async fn mint_web_token(
+        &self,
+        headers: &HashMap<String, String>,
+    ) -> Result<VkWebTokenData, ProviderError> {
+        let mut url = join_url(ProviderId::Vk, &self.login_base, "")?;
+        url.query_pairs_mut().append_pair("act", "web_token");
+
+        let mut req = self
+            .client
+            .post(url)
+            .header("User-Agent", BROWSER_UA)
+            .header("Origin", "https://vk.com")
+            .header("Referer", "https://vk.com/");
+        for (k, v) in headers {
+            if !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("referer") {
+                req = req.header(k, v);
+            }
+        }
+        let resp = req
+            .form(&[("version", "1"), ("app_id", VK_WEB_APP_ID)])
+            .send()
+            .await?;
+        let parsed: VkWebTokenResponse = decode_json(ProviderId::Vk, resp).await?;
+        if parsed.kind == "okay" {
+            parsed.data.ok_or_else(|| ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: "missing data in web_token response".to_owned(),
+            })
+        } else {
+            Err(ProviderError::AuthExpired {
+                provider: ProviderId::Vk,
+            })
+        }
+    }
+
+    async fn ensure_api_token(
+        &self,
+        creds: &mut StoredCredentials,
+    ) -> Result<(String, bool), ProviderError> {
+        if let Some(tok) = creds
+            .access_token
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            let is_web = !creds.headers.is_empty();
+            return Ok((tok.to_owned(), is_web));
+        }
+
+        if !creds.headers.is_empty() {
+            let web_tok = self.mint_web_token(&creds.headers).await?;
+            creds.access_token = Some(web_tok.access_token.clone());
+            save_credentials(self.secrets.as_ref(), ProviderId::Vk, creds)
+                .await
+                .map_err(|err| ProviderError::InvalidResponse {
+                    provider: ProviderId::Vk,
+                    details: format!("secret save failed: {err}"),
+                })?;
+            return Ok((web_tok.access_token, true));
+        }
+
+        Err(ProviderError::AuthExpired {
+            provider: ProviderId::Vk,
+        })
+    }
+
     async fn fetch_web_audio_html(
         &self,
         creds: &StoredCredentials,
@@ -119,7 +195,9 @@ impl VkMusicProvider {
     ) -> Result<String, ProviderError> {
         let mut url = join_url(ProviderId::Vk, &self.web_base, "audio")?;
         if let Some(q) = query {
-            url.query_pairs_mut().append_pair("q", q);
+            url.query_pairs_mut()
+                .append_pair("section", "search")
+                .append_pair("q", q);
         }
 
         let mut req = self.client.get(url).header("User-Agent", MOBILE_WEB_UA);
@@ -155,7 +233,9 @@ impl MusicProvider for VkMusicProvider {
                 access_token,
                 refresh_token,
             } => {
-                let users: Vec<VkUser> = self.call_method("users.get", &access_token, &[]).await?;
+                let users: Vec<VkUser> = self
+                    .call_method("users.get", &access_token, false, &[])
+                    .await?;
                 let user = users.into_iter().next().ok_or(ProviderError::AuthExpired {
                     provider: ProviderId::Vk,
                 })?;
@@ -190,12 +270,45 @@ impl MusicProvider for VkMusicProvider {
                     });
                 }
 
-                let creds = StoredCredentials {
-                    headers,
+                let mut creds = StoredCredentials {
+                    headers: headers.clone(),
                     external_user_id: Some("vk-web".to_owned()),
                     ..StoredCredentials::default()
                 };
-                let _html = self.fetch_web_audio_html(&creds, None).await?;
+
+                let mut display_name = Some("VK Музыка (браузер)".to_owned());
+                match self.mint_web_token(&headers).await {
+                    Ok(web_tok) => {
+                        creds.access_token = Some(web_tok.access_token.clone());
+                        if let Some(uid) = web_tok.user_id {
+                            creds.external_user_id = Some(uid.to_string());
+                        }
+                        if let Ok(users) = self
+                            .call_method::<Vec<VkUser>>(
+                                "users.get",
+                                &web_tok.access_token,
+                                true,
+                                &[],
+                            )
+                            .await
+                        {
+                            if let Some(u) = users.into_iter().next() {
+                                let name = format!("{} {}", u.first_name, u.last_name);
+                                if !name.trim().is_empty() {
+                                    display_name = Some(name.trim().to_owned());
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            provider = "vk",
+                            error = %err,
+                            "web_token exchange failed, validating mobile web session"
+                        );
+                        let _html = self.fetch_web_audio_html(&creds, None).await?;
+                    }
+                }
 
                 save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
                     .await
@@ -206,8 +319,10 @@ impl MusicProvider for VkMusicProvider {
 
                 info!(provider = "vk", "authenticated vk web session");
                 Ok(AccountProfile {
-                    external_user_id: "vk-web".to_owned(),
-                    display_name: Some("VK Музыка (браузер)".to_owned()),
+                    external_user_id: creds
+                        .external_user_id
+                        .unwrap_or_else(|| "vk-web".to_owned()),
+                    display_name,
                 })
             }
             AuthPayload::OAuthCode { .. } => Err(ProviderError::AuthExpired {
@@ -217,12 +332,19 @@ impl MusicProvider for VkMusicProvider {
     }
 
     async fn refresh_session(&self) -> Result<(), ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        if creds.access_token.is_none() && creds.headers.is_empty() {
-            return Err(ProviderError::AuthExpired {
-                provider: ProviderId::Vk,
-            });
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        if !creds.headers.is_empty() {
+            let web_tok = self.mint_web_token(&creds.headers).await?;
+            creds.access_token = Some(web_tok.access_token);
+            save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
+                .await
+                .map_err(|err| ProviderError::InvalidResponse {
+                    provider: ProviderId::Vk,
+                    details: format!("secret save failed: {err}"),
+                })?;
+            return Ok(());
         }
+        let _ = require_access_token(ProviderId::Vk, &creds)?;
         Ok(())
     }
 
@@ -231,21 +353,63 @@ impl MusicProvider for VkMusicProvider {
         query: &str,
         limit: u32,
     ) -> Result<Vec<ExternalTrack>, ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        if let Some(token) = creds
-            .access_token
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-        {
-            let count = limit.clamp(1, 100).to_string();
-            let list: VkAudioList = self
-                .call_method("audio.search", token, &[("q", query), ("count", &count)])
-                .await?;
-            return Ok(list.items.into_iter().map(Into::into).collect());
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let count = limit.clamp(1, 100).to_string();
+
+        if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
+            let api_res: Result<VkAudioList, ProviderError> = self
+                .call_method(
+                    "audio.search",
+                    &token,
+                    is_web,
+                    &[("q", query), ("count", &count)],
+                )
+                .await;
+
+            match api_res {
+                Ok(list) if !list.items.is_empty() => {
+                    return Ok(list.items.into_iter().map(Into::into).collect());
+                }
+                Ok(_) => {}
+                Err(ProviderError::AuthExpired { .. }) if !creds.headers.is_empty() => {
+                    if let Ok(web_tok) = self.mint_web_token(&creds.headers).await {
+                        creds.access_token = Some(web_tok.access_token.clone());
+                        let _ =
+                            save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds).await;
+                        if let Ok(list) = self
+                            .call_method::<VkAudioList>(
+                                "audio.search",
+                                &web_tok.access_token,
+                                true,
+                                &[("q", query), ("count", &count)],
+                            )
+                            .await
+                        {
+                            if !list.items.is_empty() {
+                                return Ok(list.items.into_iter().map(Into::into).collect());
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if creds.headers.is_empty() {
+                        return Err(err);
+                    }
+                    warn!(
+                        provider = "vk",
+                        error = %err,
+                        "vk audio.search failed, trying web HTML fallback"
+                    );
+                }
+            }
         }
 
-        let html = self.fetch_web_audio_html(&creds, Some(query)).await?;
-        Ok(parse_data_audio_tracks(&html, limit as usize, false))
+        if !creds.headers.is_empty() {
+            let html = self.fetch_web_audio_html(&creds, Some(query)).await?;
+            return Ok(parse_data_audio_tracks(&html, limit as usize, false));
+        }
+
+        Ok(Vec::new())
     }
 
     async fn search_artists(
@@ -253,31 +417,31 @@ impl MusicProvider for VkMusicProvider {
         query: &str,
         limit: u32,
     ) -> Result<Vec<ExternalArtist>, ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        if let Some(token) = creds
-            .access_token
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await else {
+            return Ok(Vec::new());
+        };
+        let count = limit.clamp(1, 50).to_string();
+        match self
+            .call_method::<VkArtistList>(
+                "audio.searchArtists",
+                &token,
+                is_web,
+                &[("q", query), ("count", &count)],
+            )
+            .await
         {
-            let count = limit.clamp(1, 50).to_string();
-            let list: VkArtistList = self
-                .call_method(
-                    "audio.searchArtists",
-                    token,
-                    &[("q", query), ("count", &count)],
-                )
-                .await?;
-            return Ok(list.items.into_iter().map(Into::into).collect());
+            Ok(list) => Ok(list.items.into_iter().map(Into::into).collect()),
+            Err(_) if !creds.headers.is_empty() => Ok(Vec::new()),
+            Err(err) => Err(err),
         }
-
-        Ok(Vec::new())
     }
 
     async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let (token, is_web) = self.ensure_api_token(&mut creds).await?;
         let items: Vec<VkAudioItem> = self
-            .call_method("audio.getById", token, &[("audios", external_id)])
+            .call_method("audio.getById", &token, is_web, &[("audios", external_id)])
             .await?;
         let item = items
             .into_iter()
@@ -310,8 +474,8 @@ impl MusicProvider for VkMusicProvider {
     }
 
     async fn set_track_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let (token, is_web) = self.ensure_api_token(&mut creds).await?;
         let (owner_id, audio_id) =
             external_id
                 .split_once('_')
@@ -324,7 +488,8 @@ impl MusicProvider for VkMusicProvider {
         let _: serde_json::Value = self
             .call_method(
                 method,
-                token,
+                &token,
+                is_web,
                 &[("owner_id", owner_id), ("audio_id", audio_id)],
             )
             .await?;
@@ -332,42 +497,39 @@ impl MusicProvider for VkMusicProvider {
     }
 
     async fn set_artist_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        let token = require_access_token(ProviderId::Vk, &creds)?;
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let (token, is_web) = self.ensure_api_token(&mut creds).await?;
         let method = if liked {
             "audio.followArtist"
         } else {
             "audio.unfollowArtist"
         };
         let _: serde_json::Value = self
-            .call_method(method, token, &[("artist_id", external_id)])
+            .call_method(method, &token, is_web, &[("artist_id", external_id)])
             .await?;
         Ok(())
     }
 
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
-        let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        if let Some(token) = creds
-            .access_token
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-        {
-            let list: VkAudioList = self
-                .call_method("audio.get", token, &[("count", "100")])
-                .await?;
-
-            return Ok(UserLibrarySnapshot {
-                liked_tracks: list
-                    .items
-                    .into_iter()
-                    .map(|item| {
-                        let mut track: ExternalTrack = item.into();
-                        track.is_liked = true;
-                        track
-                    })
-                    .collect(),
-                liked_artists: Vec::new(),
-            });
+        let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
+            if let Ok(list) = self
+                .call_method::<VkAudioList>("audio.get", &token, is_web, &[("count", "100")])
+                .await
+            {
+                return Ok(UserLibrarySnapshot {
+                    liked_tracks: list
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let mut track: ExternalTrack = item.into();
+                            track.is_liked = true;
+                            track
+                        })
+                        .collect(),
+                    liked_artists: Vec::new(),
+                });
+            }
         }
 
         let html = self.fetch_web_audio_html(&creds, None).await?;
@@ -445,6 +607,19 @@ fn decode_html_entities(input: &str) -> String {
         .replace("&#039;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+}
+
+#[derive(Debug, Deserialize)]
+struct VkWebTokenResponse {
+    #[serde(rename = "type")]
+    kind: String,
+    data: Option<VkWebTokenData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VkWebTokenData {
+    access_token: String,
+    user_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]

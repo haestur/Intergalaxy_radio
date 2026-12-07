@@ -379,6 +379,53 @@ async fn vk_web_session_auth_and_audio_search() {
 }
 
 #[tokio::test]
+async fn vk_web_token_exchange_and_api_search() {
+    let server = MockServer::start().await;
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = VkMusicProvider::with_base_url(secrets, server.uri()).expect("vk web token");
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"type":"okay","data":{"access_token":"web-tok-1","user_id":777}}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users.get"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(include_str!("fixtures/vk_users_get.json")),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/audio.search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(include_str!("fixtures/vk_audio_search.json")),
+        )
+        .mount(&server)
+        .await;
+
+    let headers =
+        std::collections::HashMap::from([("Cookie".to_owned(), "remixsid=abc123".to_owned())]);
+    let profile = provider
+        .authenticate(AuthPayload::SessionHeaders { headers })
+        .await
+        .expect("vk web_token auth");
+    assert_eq!(profile.display_name.as_deref(), Some("Юрий Гагарин"));
+
+    let tracks = provider
+        .search_tracks("Алиса", 5)
+        .await
+        .expect("vk web_token search");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].title, "Трасса Е-95");
+}
+
+#[tokio::test]
 async fn soundcloud_auth_search_and_transcoding_stream() {
     let server = MockServer::start().await;
     let secrets = Arc::new(InMemorySecretStore::new());
