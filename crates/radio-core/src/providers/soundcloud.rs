@@ -69,7 +69,12 @@ impl MusicProvider for SoundCloudProvider {
         };
 
         let url = join_url(ProviderId::Soundcloud, &self.api_base, "me")?;
-        let resp = self.client.get(url).bearer_auth(&access_token).send().await?;
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(&access_token)
+            .send()
+            .await?;
         let profile: SoundCloudUser = decode_json(ProviderId::Soundcloud, resp).await?;
         let uid = profile.id.to_string();
 

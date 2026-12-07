@@ -257,10 +257,12 @@ impl MusicProvider for YtMusicProvider {
                 reason: "no direct adaptive audio stream in player response".to_owned(),
             })?;
 
-        let stream_url = selected.url.ok_or_else(|| ProviderError::StreamUnavailable {
-            provider: ProviderId::Ytmusic,
-            reason: "stream URL missing".to_owned(),
-        })?;
+        let stream_url = selected
+            .url
+            .ok_or_else(|| ProviderError::StreamUnavailable {
+                provider: ProviderId::Ytmusic,
+                reason: "stream URL missing".to_owned(),
+            })?;
 
         let format = if selected.itag == 251 || selected.mime_type.contains("opus") {
             "opus"

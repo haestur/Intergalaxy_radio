@@ -53,7 +53,12 @@ impl SpotifyProvider {
 
     async fn fetch_profile(&self, access_token: &str) -> Result<AccountProfile, ProviderError> {
         let url = join_url(ProviderId::Spotify, &self.api_base, "v1/me")?;
-        let resp = self.client.get(url).bearer_auth(access_token).send().await?;
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(access_token)
+            .send()
+            .await?;
         let profile: SpotifyProfile = decode_json(ProviderId::Spotify, resp).await?;
         Ok(AccountProfile {
             external_user_id: profile.id,

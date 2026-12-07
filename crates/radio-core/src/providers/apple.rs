@@ -248,8 +248,7 @@ impl MusicProvider for AppleMusicProvider {
         let songs: AppleDataList<AppleSongResource> =
             decode_json(ProviderId::Apple, songs_resp).await?;
 
-        let mut artists_url =
-            join_url(ProviderId::Apple, &self.api_base, "v1/me/library/artists")?;
+        let mut artists_url = join_url(ProviderId::Apple, &self.api_base, "v1/me/library/artists")?;
         artists_url.query_pairs_mut().append_pair("limit", "50");
         let artists_resp = Self::apply_auth(self.client.get(artists_url), &creds)?
             .send()

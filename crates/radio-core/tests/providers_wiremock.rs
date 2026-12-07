@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use radio_core::crypto::{InMemorySecretStore, load_credentials};
+use radio_core::crypto::{load_credentials, InMemorySecretStore};
 use radio_core::db::Database;
 use radio_core::error::ProviderError;
 use radio_core::models::{AuthPayload, ProviderId, StreamPayload};
@@ -85,8 +85,8 @@ async fn spotify_auth_search_stream_and_rate_limit() {
 async fn apple_auth_search_and_web_playback() {
     let server = MockServer::start().await;
     let secrets = Arc::new(InMemorySecretStore::new());
-    let provider = AppleMusicProvider::with_base_url(secrets, server.uri())
-        .expect("create apple provider");
+    let provider =
+        AppleMusicProvider::with_base_url(secrets, server.uri()).expect("create apple provider");
 
     Mock::given(method("GET"))
         .and(path("/v1/me/storefront"))
@@ -115,7 +115,10 @@ async fn apple_auth_search_and_web_playback() {
         .expect("apple auth");
     assert_eq!(profile.external_user_id, "us");
 
-    let tracks = provider.search_tracks("Starlight", 5).await.expect("search");
+    let tracks = provider
+        .search_tracks("Starlight", 5)
+        .await
+        .expect("search");
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].isrc.as_deref(), Some("GBAHT0600084"));
 
@@ -205,8 +208,7 @@ async fn yandex_connect_disconnect_and_best_stream() {
     Mock::given(method("GET"))
         .and(path("/search"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(include_str!("fixtures/yandex_search.json")),
+            ResponseTemplate::new(200).set_body_string(include_str!("fixtures/yandex_search.json")),
         )
         .mount(&server)
         .await;
@@ -284,8 +286,7 @@ async fn vk_auth_search_and_401_error() {
     Mock::given(method("GET"))
         .and(path("/users.get"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(include_str!("fixtures/vk_users_get.json")),
+            ResponseTemplate::new(200).set_body_string(include_str!("fixtures/vk_users_get.json")),
         )
         .mount(&server)
         .await;
@@ -339,8 +340,7 @@ async fn soundcloud_auth_search_and_transcoding_stream() {
     Mock::given(method("GET"))
         .and(path("/me"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(include_str!("fixtures/soundcloud_me.json")),
+            ResponseTemplate::new(200).set_body_string(include_str!("fixtures/soundcloud_me.json")),
         )
         .mount(&server)
         .await;
@@ -354,8 +354,8 @@ async fn soundcloud_auth_search_and_transcoding_stream() {
         .mount(&server)
         .await;
 
-    let track_body = include_str!("fixtures/soundcloud_track.json")
-        .replace("{{MOCK_URL}}", &server.uri());
+    let track_body =
+        include_str!("fixtures/soundcloud_track.json").replace("{{MOCK_URL}}", &server.uri());
     Mock::given(method("GET"))
         .and(path("/tracks/999"))
         .respond_with(ResponseTemplate::new(200).set_body_string(track_body))
@@ -380,7 +380,10 @@ async fn soundcloud_auth_search_and_transcoding_stream() {
         .expect("sc auth");
     assert_eq!(profile.display_name.as_deref(), Some("NebulaDJ"));
 
-    let tracks = provider.search_tracks("Deep Space", 5).await.expect("sc search");
+    let tracks = provider
+        .search_tracks("Deep Space", 5)
+        .await
+        .expect("sc search");
     assert_eq!(tracks[0].title, "Deep Space Ambient");
 
     let stream = provider.get_stream("999").await.expect("sc stream");

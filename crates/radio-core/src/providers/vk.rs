@@ -189,13 +189,13 @@ impl MusicProvider for VkMusicProvider {
                 reason: "audio item not found".to_owned(),
             })?;
 
-        let stream_url = item
-            .url
-            .filter(|u| !u.is_empty())
-            .ok_or_else(|| ProviderError::StreamUnavailable {
-                provider: ProviderId::Vk,
-                reason: "audio URL restricted or empty".to_owned(),
-            })?;
+        let stream_url =
+            item.url
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| ProviderError::StreamUnavailable {
+                    provider: ProviderId::Vk,
+                    reason: "audio URL restricted or empty".to_owned(),
+                })?;
 
         let format = if stream_url.contains(".m3u8") {
             "hls"
@@ -224,7 +224,11 @@ impl MusicProvider for VkMusicProvider {
 
         let method = if liked { "audio.add" } else { "audio.delete" };
         let _: serde_json::Value = self
-            .call_method(method, token, &[("owner_id", owner_id), ("audio_id", audio_id)])
+            .call_method(
+                method,
+                token,
+                &[("owner_id", owner_id), ("audio_id", audio_id)],
+            )
             .await?;
         Ok(())
     }

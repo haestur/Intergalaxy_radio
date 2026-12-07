@@ -66,11 +66,7 @@ mod desktop {
             .map_err(|e| StorageError::SecretStore(format!("keyring task join failed: {e}")))?
         }
 
-        async fn delete_secret(
-            &self,
-            provider: ProviderId,
-            key: &str,
-        ) -> Result<(), StorageError> {
+        async fn delete_secret(&self, provider: ProviderId, key: &str) -> Result<(), StorageError> {
             let account = Self::account_key(provider, key);
             tokio::task::spawn_blocking(move || {
                 let entry = Entry::new(SERVICE_NAME, &account)

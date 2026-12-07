@@ -125,7 +125,11 @@ pub struct AccountDto {
 ///
 /// Implements a redacted [`fmt::Debug`] so tokens and cookies never appear in logs.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AuthPayload {
     /// OAuth 2.0 authorization code + PKCE verifier.
     #[serde(rename = "oauthCode")]
@@ -178,7 +182,11 @@ impl fmt::Debug for AuthPayload {
 ///
 /// Implements a redacted [`fmt::Debug`] so access tokens and auth headers are masked.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum StreamPayload {
     /// Direct audio URL decoded natively by `symphonia` + `rodio`.
     DirectUrl {
