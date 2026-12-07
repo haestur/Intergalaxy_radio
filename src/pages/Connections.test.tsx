@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen } from "@solidjs/testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { tauriApi } from "../api/tauri";
+import { applyBrowserAuthResult } from "../stores/accountsStore";
 import { ConnectionsPage } from "./Connections";
 
 describe("ConnectionsPage", () => {
@@ -41,6 +42,7 @@ describe("ConnectionsPage", () => {
     await vi.waitFor(() => {
       expect(browserSpy).toHaveBeenCalledWith("yandex", null, null);
     });
+    applyBrowserAuthResult({ provider: "yandex", account: null, error: null });
 
     const tokenButtons = screen.getAllByRole("button", { name: "Токен" });
     const firstTokenBtn = tokenButtons[0];

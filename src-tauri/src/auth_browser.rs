@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 #[cfg(desktop)]
 use tauri::webview::PageLoadEvent;
 #[cfg(desktop)]
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 #[cfg(desktop)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(desktop)]
@@ -59,7 +59,10 @@ pub async fn start_browser_auth(
     client_id: Option<String>,
     developer_jwt: Option<String>,
 ) -> Result<(), AppError> {
-    let clean_client_id = client_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let clean_client_id = client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let clean_dev_jwt = developer_jwt
         .as_deref()
         .map(str::trim)
@@ -121,9 +124,12 @@ pub async fn start_browser_auth(
     let completed_for_load = Arc::clone(&completed);
     let dev_jwt_for_load = clean_dev_jwt.clone();
 
+    let app_for_close = app.clone();
+    let completed_for_close = Arc::clone(&completed);
+
     let title = format!("Вход — {}", provider_title(provider));
 
-    WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url))
+    let auth_win = WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url))
         .title(title)
         .inner_size(520.0, 720.0)
         .incognito(true)
@@ -243,6 +249,21 @@ pub async fn start_browser_auth(
             )
         })?;
 
+    auth_win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed)
+            && !completed_for_close.swap(true, Ordering::SeqCst)
+        {
+            let _ = app_for_close.emit(
+                "auth://browser-completed",
+                BrowserAuthResult {
+                    provider,
+                    account: None,
+                    error: None,
+                },
+            );
+        }
+    });
+
     Ok(())
 }
 
@@ -283,7 +304,11 @@ async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Re
     let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
 
     let mut auth_url = Url::parse("https://accounts.spotify.com/authorize").map_err(|err| {
-        AppError::new("VALIDATION_ERROR", err.to_string(), Some(ProviderId::Spotify))
+        AppError::new(
+            "VALIDATION_ERROR",
+            err.to_string(),
+            Some(ProviderId::Spotify),
+        )
     })?;
     auth_url
         .query_pairs_mut()

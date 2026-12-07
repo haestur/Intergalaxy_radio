@@ -113,9 +113,9 @@ impl MasterCipher {
             let decoded = B64.decode(encoded.trim()).map_err(|err| {
                 StorageError::SecretStore(format!("invalid master key encoding: {err}"))
             })?;
-            let key_bytes: [u8; 32] = decoded.try_into().map_err(|_| {
-                StorageError::SecretStore("master key must be 32 bytes".to_owned())
-            })?;
+            let key_bytes: [u8; 32] = decoded
+                .try_into()
+                .map_err(|_| StorageError::SecretStore("master key must be 32 bytes".to_owned()))?;
             return Ok(Self { key_bytes });
         }
 
@@ -132,9 +132,8 @@ impl MasterCipher {
     pub fn encrypt_str(&self, plaintext: &str) -> Result<String, StorageError> {
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key_bytes));
         let mut nonce_bytes = [0u8; 12];
-        getrandom::getrandom(&mut nonce_bytes).map_err(|err| {
-            StorageError::SecretStore(format!("failed to generate nonce: {err}"))
-        })?;
+        getrandom::getrandom(&mut nonce_bytes)
+            .map_err(|err| StorageError::SecretStore(format!("failed to generate nonce: {err}")))?;
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = cipher
             .encrypt(nonce, plaintext.as_bytes())

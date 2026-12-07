@@ -299,10 +299,7 @@ pub fn deduplicate_tracks(external_tracks: Vec<ExternalTrack>) -> Vec<CanonicalT
             is_available: true,
         };
 
-        if let Some((_, canonical)) = groups
-            .iter_mut()
-            .find(|(rep, _)| tracks_match(rep, &ext))
-        {
+        if let Some((_, canonical)) = groups.iter_mut().find(|(rep, _)| tracks_match(rep, &ext)) {
             if canonical.isrc.is_none() {
                 canonical.isrc = normalize_isrc(ext.isrc.as_deref());
             }
@@ -349,10 +346,7 @@ pub fn deduplicate_artists(external_artists: Vec<ExternalArtist>) -> Vec<Canonic
             sync_status: ArtistSyncStatus::Synced,
         };
 
-        if let Some((_, canonical)) = groups
-            .iter_mut()
-            .find(|(rep, _)| artists_match(rep, &ext))
-        {
+        if let Some((_, canonical)) = groups.iter_mut().find(|(rep, _)| artists_match(rep, &ext)) {
             if canonical.avatar_url.is_none() {
                 canonical.avatar_url = ext.avatar_url;
             }

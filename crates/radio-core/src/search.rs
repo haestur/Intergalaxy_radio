@@ -64,14 +64,22 @@ pub async fn aggregated_search(
         let q_tracks = q.clone();
         track_jobs.spawn(async move {
             let pid = p_tracks.id();
-            (pid, p_tracks.search_tracks(&q_tracks, ONLINE_TRACK_LIMIT).await)
+            (
+                pid,
+                p_tracks.search_tracks(&q_tracks, ONLINE_TRACK_LIMIT).await,
+            )
         });
 
         let p_artists = provider;
         let q_artists = q.clone();
         artist_jobs.spawn(async move {
             let pid = p_artists.id();
-            (pid, p_artists.search_artists(&q_artists, ONLINE_ARTIST_LIMIT).await)
+            (
+                pid,
+                p_artists
+                    .search_artists(&q_artists, ONLINE_ARTIST_LIMIT)
+                    .await,
+            )
         });
     }
 
@@ -112,7 +120,9 @@ mod tests {
 
     use super::*;
     use crate::error::ProviderError;
-    use crate::models::{AccountProfile, AuthPayload, ProviderId, StreamPayload, UserLibrarySnapshot};
+    use crate::models::{
+        AccountProfile, AuthPayload, ProviderId, StreamPayload, UserLibrarySnapshot,
+    };
     use crate::providers::MusicProvider;
 
     struct StubProvider {

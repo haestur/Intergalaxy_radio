@@ -93,10 +93,7 @@ impl YtMusicProvider {
             .or_else(|| extract_cookie_value(cookie_header, "__Secure-3PAPISID"))
             .or_else(|| extract_cookie_value(cookie_header, "__Secure-1PAPISID"))?;
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs();
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let input = format!("{ts} {sapisid} https://music.youtube.com");
         let digest = Sha1::digest(input.as_bytes());
         let hex_digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
