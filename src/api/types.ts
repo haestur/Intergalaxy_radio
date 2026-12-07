@@ -75,6 +75,14 @@ export interface CanonicalArtist {
   sources: ArtistSourceInfo[];
 }
 
+export interface ExternalArtist {
+  provider: ProviderId;
+  externalId: string;
+  name: string;
+  avatarUrl: string | null;
+  sampleTitles: string[];
+}
+
 export interface PlaylistDto {
   id: string;
   title: string;

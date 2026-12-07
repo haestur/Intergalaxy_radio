@@ -167,11 +167,41 @@ impl MusicProvider for YandexMusicProvider {
         let parsed: YandexEnvelope<YandexSearchResult> =
             decode_json(ProviderId::Yandex, resp).await?;
 
-        Ok(parsed
+        let mut artists: Vec<ExternalArtist> = parsed
             .result
             .artists
             .map(|a| a.results.into_iter().map(Into::into).collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+
+        if artists.is_empty() && self.api_base == DEFAULT_API_BASE {
+            let mut all_url = join_url(ProviderId::Yandex, &self.api_base, "search")?;
+            all_url
+                .query_pairs_mut()
+                .append_pair("text", query)
+                .append_pair("type", "all")
+                .append_pair("page", "0")
+                .append_pair("pageSize", &limit.clamp(1, 50).to_string());
+            if let Ok(all_resp) = self
+                .client
+                .get(all_url)
+                .header("Authorization", Self::auth_header(token))
+                .send()
+                .await
+            {
+                if let Ok(all_parsed) =
+                    decode_json::<YandexEnvelope<YandexSearchResult>>(ProviderId::Yandex, all_resp)
+                        .await
+                {
+                    artists = all_parsed
+                        .result
+                        .artists
+                        .map(|a| a.results.into_iter().map(Into::into).collect())
+                        .unwrap_or_default();
+                }
+            }
+        }
+
+        Ok(artists)
     }
 
     async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
@@ -301,18 +331,48 @@ impl MusicProvider for YandexMusicProvider {
         let liked_artists_env: YandexEnvelope<Vec<YandexArtist>> =
             decode_json(ProviderId::Yandex, artists_resp).await?;
 
-        Ok(UserLibrarySnapshot {
-            liked_tracks: liked_tracks_env
-                .result
-                .library
-                .tracks
-                .into_iter()
-                .map(|t| {
-                    let mut ext: ExternalTrack = t.into();
+        let raw_tracks = liked_tracks_env.result.library.tracks;
+        let ids_missing_meta: Vec<String> = raw_tracks
+            .iter()
+            .filter(|t| t.title.as_deref().is_none_or(|s| s.trim().is_empty()))
+            .map(|t| json_id_to_string(t.id.clone()))
+            .collect();
+
+        let mut liked_tracks: Vec<ExternalTrack> = raw_tracks
+            .into_iter()
+            .filter(|t| t.title.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .map(|t| {
+                let mut ext: ExternalTrack = t.into();
+                ext.is_liked = true;
+                ext
+            })
+            .collect();
+
+        if !ids_missing_meta.is_empty() {
+            let meta_url = join_url(ProviderId::Yandex, &self.api_base, "tracks")?;
+            for chunk in ids_missing_meta.chunks(100) {
+                let joined = chunk.join(",");
+                let resp = self
+                    .client
+                    .post(meta_url.clone())
+                    .header("Authorization", Self::auth_header(token))
+                    .form(&[("track-ids", joined.as_str())])
+                    .send()
+                    .await?;
+                let hydrated: YandexEnvelope<Vec<YandexTrack>> =
+                    decode_json(ProviderId::Yandex, resp).await?;
+                for item in hydrated.result {
+                    let mut ext: ExternalTrack = item.into();
                     ext.is_liked = true;
-                    ext
-                })
-                .collect(),
+                    if !ext.title.trim().is_empty() {
+                        liked_tracks.push(ext);
+                    }
+                }
+            }
+        }
+
+        Ok(UserLibrarySnapshot {
+            liked_tracks,
             liked_artists: liked_artists_env
                 .result
                 .into_iter()

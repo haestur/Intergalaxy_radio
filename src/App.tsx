@@ -22,6 +22,7 @@ import {
 } from "./stores/accountsStore";
 import {
   applyLibraryIndexed,
+  applySyncQueueProgress,
   libraryState,
   loadInitialLibrary,
   selectPlaylist,
@@ -68,6 +69,13 @@ export const App: Component = () => {
       .onLibraryIndexed((evt) => {
         void applyLibraryIndexed(evt);
         void loadAccounts();
+      })
+      .then((fn) => {
+        unlistenFns.push(fn);
+      });
+    void tauriApi
+      .onSyncQueueUpdated((evt) => {
+        void applySyncQueueProgress(evt);
       })
       .then((fn) => {
         unlistenFns.push(fn);

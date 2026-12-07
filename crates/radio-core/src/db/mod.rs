@@ -13,7 +13,8 @@ use crate::matcher::{artists_match, normalize_isrc, normalize_label, tracks_matc
 use crate::models::{
     AccountDto, AccountStatus, ArtistSourceInfo, ArtistSyncStatus, CanonicalArtist, CanonicalTrack,
     ExportedPlaylist, ExportedPlaylistItem, ExternalArtist, ExternalTrack, PlaylistDto,
-    PlaylistItemDto, ProviderId, TrackCandidateDto, TrackSourceInfo,
+    PlaylistItemDto, ProviderId, SyncQueueProgressEvent, SyncQueueTask, SyncTaskType,
+    TrackCandidateDto, TrackSourceInfo,
 };
 
 /// Embedded SQLx migrations from `crates/radio-core/src/db/migrations`.
@@ -792,6 +793,315 @@ impl Database {
 
         tx.commit().await?;
         Ok((tracks_indexed, artists_indexed))
+    }
+
+    /// Fetches a single canonical artist by ID with all provider link records.
+    pub async fn get_artist(&self, artist_id: &str) -> Result<CanonicalArtist, StorageError> {
+        let row: Option<ArtistRow> =
+            sqlx::query_as("SELECT id, name, avatar_url, is_liked FROM artists WHERE id = ?")
+                .bind(artist_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(artist_row) = row else {
+            return Err(StorageError::NotFound {
+                entity: "artist",
+                id: artist_id.to_owned(),
+            });
+        };
+
+        let source_rows: Vec<ArtistSourceRow> = sqlx::query_as(
+            "SELECT artist_id, provider, external_id, is_liked_remote, sync_status
+             FROM artist_sources WHERE artist_id = ?",
+        )
+        .bind(artist_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut sources = Vec::with_capacity(source_rows.len());
+        for src in source_rows {
+            let provider = ProviderId::from_db_str(&src.provider).ok_or_else(|| {
+                StorageError::InvalidData(format!("unknown provider `{}`", src.provider))
+            })?;
+            sources.push(ArtistSourceInfo {
+                provider,
+                external_id: src.external_id,
+                is_liked_remote: src.is_liked_remote != 0,
+                sync_status: parse_artist_sync_status(&src.sync_status)?,
+            });
+        }
+
+        Ok(CanonicalArtist {
+            id: artist_row.id,
+            name: artist_row.name,
+            avatar_url: artist_row.avatar_url,
+            is_liked: artist_row.is_liked != 0,
+            sources,
+        })
+    }
+
+    /// Collects sample local track titles for catalog confirmation during artist matching.
+    pub async fn sample_track_titles_for_artist(
+        &self,
+        artist_name: &str,
+        limit: u32,
+    ) -> Result<Vec<String>, StorageError> {
+        let norm = normalize_label(artist_name);
+        if norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", artist_name.trim());
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT title FROM tracks WHERE artist_names LIKE ? LIMIT ?")
+                .bind(pattern)
+                .bind(i64::from(limit.clamp(1, 20)))
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(t,)| t).collect())
+    }
+
+    /// Updates an artist's local like state and atomically enqueues cross-provider sync jobs.
+    pub async fn set_artist_like_and_enqueue(
+        &self,
+        artist_id: &str,
+        liked: bool,
+        target_providers: &[ProviderId],
+        now_unix: i64,
+    ) -> Result<CanonicalArtist, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query("UPDATE artists SET is_liked = ? WHERE id = ?")
+            .bind(i64::from(liked))
+            .bind(artist_id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(StorageError::NotFound {
+                entity: "artist",
+                id: artist_id.to_owned(),
+            });
+        }
+
+        let task_type = if liked {
+            SyncTaskType::LikeArtist
+        } else {
+            SyncTaskType::UnlikeArtist
+        };
+
+        for provider in target_providers {
+            let p_str = provider.as_str();
+            sqlx::query(
+                "UPDATE artist_sources SET sync_status = 'pending'
+                 WHERE artist_id = ? AND provider = ?",
+            )
+            .bind(artist_id)
+            .bind(p_str)
+            .execute(&mut *tx)
+            .await?;
+
+            let existing: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM sync_queue
+                 WHERE entity_id = ? AND target_provider = ?
+                   AND status IN ('pending', 'processing')",
+            )
+            .bind(artist_id)
+            .bind(p_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some((task_id,)) = existing {
+                sqlx::query(
+                    "UPDATE sync_queue
+                     SET task_type = ?, status = 'pending', retry_count = 0,
+                         next_retry_at = 0, error_message = NULL
+                     WHERE id = ?",
+                )
+                .bind(task_type.as_str())
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO sync_queue
+                     (task_type, entity_id, target_provider, status, retry_count, next_retry_at, created_at)
+                     VALUES (?, ?, ?, 'pending', 0, 0, ?)",
+                )
+                .bind(task_type.as_str())
+                .bind(artist_id)
+                .bind(p_str)
+                .bind(now_unix)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        self.get_artist(artist_id).await
+    }
+
+    /// Creates or replaces a provider source link for an artist.
+    pub async fn upsert_artist_source(
+        &self,
+        artist_id: &str,
+        provider: ProviderId,
+        external_id: &str,
+        is_liked_remote: bool,
+        sync_status: ArtistSyncStatus,
+    ) -> Result<CanonicalArtist, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM artists WHERE id = ?")
+            .bind(artist_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(StorageError::NotFound {
+                entity: "artist",
+                id: artist_id.to_owned(),
+            });
+        }
+
+        let p_str = provider.as_str();
+        sqlx::query("DELETE FROM artist_sources WHERE artist_id = ? AND provider = ?")
+            .bind(artist_id)
+            .bind(p_str)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM artist_sources WHERE provider = ? AND external_id = ?")
+            .bind(p_str)
+            .bind(external_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let src_id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO artist_sources
+             (id, artist_id, provider, external_id, is_liked_remote, sync_status)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(src_id)
+        .bind(artist_id)
+        .bind(p_str)
+        .bind(external_id)
+        .bind(i64::from(is_liked_remote))
+        .bind(sync_status.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.get_artist(artist_id).await
+    }
+
+    /// Claims up to `limit` due `pending` tasks from `sync_queue` and marks them `processing`.
+    pub async fn claim_due_sync_tasks(
+        &self,
+        now_unix: i64,
+        limit: u32,
+    ) -> Result<Vec<SyncQueueTask>, StorageError> {
+        #[derive(FromRow)]
+        struct SyncRow {
+            id: i64,
+            task_type: String,
+            entity_id: String,
+            target_provider: String,
+            retry_count: i64,
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<SyncRow> = sqlx::query_as(
+            "SELECT id, task_type, entity_id, target_provider, retry_count
+             FROM sync_queue
+             WHERE status = 'pending' AND next_retry_at <= ?
+             ORDER BY id ASC
+             LIMIT ?",
+        )
+        .bind(now_unix)
+        .bind(i64::from(limit.clamp(1, 50)))
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut claimed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let task_type = SyncTaskType::from_db_str(&row.task_type).ok_or_else(|| {
+                StorageError::InvalidData(format!("unknown sync task_type `{}`", row.task_type))
+            })?;
+            let target_provider = ProviderId::from_db_str(&row.target_provider).ok_or_else(|| {
+                StorageError::InvalidData(format!("unknown provider `{}`", row.target_provider))
+            })?;
+
+            sqlx::query("UPDATE sync_queue SET status = 'processing' WHERE id = ?")
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
+
+            claimed.push(SyncQueueTask {
+                id: row.id,
+                task_type,
+                entity_id: row.entity_id,
+                target_provider,
+                retry_count: u32::try_from(row.retry_count.max(0)).unwrap_or(0),
+            });
+        }
+
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    /// Marks a `sync_queue` task as completed (`done`).
+    pub async fn complete_sync_task(&self, task_id: i64) -> Result<(), StorageError> {
+        sqlx::query("UPDATE sync_queue SET status = 'done', error_message = NULL WHERE id = ?")
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Reschedules a failed task with backoff or marks it permanently `failed` after `max_retries`.
+    pub async fn reschedule_or_fail_sync_task(
+        &self,
+        task_id: i64,
+        next_retry_count: u32,
+        max_retries: u32,
+        next_retry_at: i64,
+        error_message: &str,
+    ) -> Result<(), StorageError> {
+        let new_status = if next_retry_count >= max_retries {
+            "failed"
+        } else {
+            "pending"
+        };
+        sqlx::query(
+            "UPDATE sync_queue
+             SET status = ?, retry_count = ?, next_retry_at = ?, error_message = ?
+             WHERE id = ?",
+        )
+        .bind(new_status)
+        .bind(i64::from(next_retry_count))
+        .bind(next_retry_at)
+        .bind(error_message)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns aggregate counts of pending, processing, and failed tasks in `sync_queue`.
+    pub async fn sync_queue_progress(&self) -> Result<SyncQueueProgressEvent, StorageError> {
+        let (pending,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sync_queue WHERE status = 'pending'")
+                .fetch_one(&self.pool)
+                .await?;
+        let (processing,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sync_queue WHERE status = 'processing'")
+                .fetch_one(&self.pool)
+                .await?;
+        let (failed,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM sync_queue WHERE status = 'failed'")
+                .fetch_one(&self.pool)
+                .await?;
+
+        Ok(SyncQueueProgressEvent {
+            pending: usize::try_from(pending.max(0)).unwrap_or(0),
+            processing: usize::try_from(processing.max(0)).unwrap_or(0),
+            failed: usize::try_from(failed.max(0)).unwrap_or(0),
+        })
     }
 
     async fn hydrate_tracks(

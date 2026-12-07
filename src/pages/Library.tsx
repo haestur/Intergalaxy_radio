@@ -1,5 +1,5 @@
-import { Show, type Component } from "solid-js";
-import { PROVIDER_META } from "../api/types";
+import { createMemo, createSignal, For, Show, type Component } from "solid-js";
+import { PROVIDER_META, type ProviderId } from "../api/types";
 import { TrackTable } from "../components/TrackTable";
 import {
   addCanonicalTrackToPlaylist,
@@ -9,25 +9,66 @@ import {
 } from "../stores/libraryStore";
 import { playerState } from "../stores/playerStore";
 
+const PROVIDER_ORDER: ReadonlyArray<ProviderId> = [
+  "yandex",
+  "vk",
+  "ytmusic",
+  "spotify",
+  "soundcloud",
+  "apple",
+];
+
 export const LibraryPage: Component = () => {
+  const [selectedProvider, setSelectedProvider] = createSignal<
+    ProviderId | "all"
+  >("all");
+
+  const countsByProvider = createMemo(() => {
+    const counts: Record<ProviderId, number> = {
+      yandex: 0,
+      vk: 0,
+      ytmusic: 0,
+      spotify: 0,
+      soundcloud: 0,
+      apple: 0,
+    };
+    for (const track of libraryState.likedTracks) {
+      for (const src of track.sources) {
+        counts[src.provider] += 1;
+      }
+    }
+    return counts;
+  });
+
+  const filteredTracks = createMemo(() => {
+    const target = selectedProvider();
+    if (target === "all") {
+      return libraryState.likedTracks;
+    }
+    return libraryState.likedTracks.filter((track) =>
+      track.sources.some((s) => s.provider === target),
+    );
+  });
+
   return (
     <section class="flex flex-col gap-4">
       <header class="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 class="text-xl font-semibold text-text-primary">Медиатека</h1>
           <p class="text-sm text-text-secondary">
-            Агрегированные любимые треки со всех подключенных сервисов
+            Агрегированные любимые треки по всем подключенным площадкам
           </p>
         </div>
         <div class="flex items-center gap-3">
           <span class="font-mono text-xs text-text-secondary">
-            {libraryState.likedTracks.length} треков
+            {filteredTracks().length} / {libraryState.likedTracks.length} треков
           </span>
           <button
             type="button"
             disabled={libraryState.isSyncing}
             onClick={() => {
-              void syncLibrary(null);
+              const target = selectedProvider();
+              void syncLibrary(target === "all" ? null : target);
             }}
             class="min-h-11 rounded-lg border border-accent-primary/50 bg-accent-primary/15 px-3.5 text-xs font-medium text-text-primary transition-colors hover:bg-accent-primary/25 disabled:opacity-50"
           >
@@ -37,6 +78,43 @@ export const LibraryPage: Component = () => {
           </button>
         </div>
       </header>
+
+      {/* Разделы по площадкам */}
+      <div class="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setSelectedProvider("all")}
+          class={`min-h-10 rounded-lg border px-3 text-xs font-medium transition-colors ${
+            selectedProvider() === "all"
+              ? "border-accent-primary bg-accent-primary/20 text-text-primary"
+              : "border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+          }`}
+        >
+          Все площадки ({libraryState.likedTracks.length})
+        </button>
+        <For each={PROVIDER_ORDER}>
+          {(pid) => {
+            const count = () => countsByProvider()[pid];
+            return (
+              <button
+                type="button"
+                onClick={() => setSelectedProvider(pid)}
+                class={`flex min-h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                  selectedProvider() === pid
+                    ? "border-accent-sky bg-accent-sky/15 text-accent-sky"
+                    : "border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                }`}
+              >
+                <span class="font-mono font-semibold">
+                  {PROVIDER_META[pid].code}
+                </span>
+                <span>{PROVIDER_META[pid].label}</span>
+                <span class="font-mono text-[11px] opacity-80">({count()})</span>
+              </button>
+            );
+          }}
+        </For>
+      </div>
 
       <Show when={libraryState.lastIndexed}>
         {(evt) => (
@@ -48,7 +126,7 @@ export const LibraryPage: Component = () => {
       </Show>
 
       <TrackTable
-        tracks={libraryState.likedTracks}
+        tracks={filteredTracks()}
         activeTrackId={playerState.currentTrack?.id ?? null}
         activeProvider={playerState.activeProvider}
         playlists={libraryState.playlists}

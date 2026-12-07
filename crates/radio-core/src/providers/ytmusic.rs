@@ -145,6 +145,54 @@ impl YtMusicProvider {
         url.query_pairs_mut().append_pair("prettyPrint", "false");
         Ok(url)
     }
+
+    async fn browse_pages(
+        &self,
+        creds: &StoredCredentials,
+        browse_id: &str,
+        max_pages: usize,
+    ) -> Result<Vec<Value>, ProviderError> {
+        let url = self.innertube_url("youtubei/v1/browse")?;
+        let first_body = json!({
+            "context": Self::innertube_context(),
+            "browseId": browse_id
+        });
+        let first_resp = Self::apply_auth(self.client.post(url.clone()), creds)?
+            .json(&first_body)
+            .send()
+            .await?;
+        let first_raw: Value = decode_json(ProviderId::Ytmusic, first_resp).await?;
+
+        let mut pages = vec![first_raw];
+        for _ in 1..max_pages {
+            let Some(last_page) = pages.last() else {
+                break;
+            };
+            let Some(continuation) = extract_ytm_continuation(last_page) else {
+                break;
+            };
+            let mut next_url = url.clone();
+            next_url
+                .query_pairs_mut()
+                .append_pair("continuation", &continuation);
+            let next_body = json!({
+                "context": Self::innertube_context(),
+                "continuation": continuation
+            });
+            let Ok(resp) = Self::apply_auth(self.client.post(next_url), creds)?
+                .json(&next_body)
+                .send()
+                .await
+            else {
+                break;
+            };
+            let Ok(next_raw) = decode_json::<Value>(ProviderId::Ytmusic, resp).await else {
+                break;
+            };
+            pages.push(next_raw);
+        }
+        Ok(pages)
+    }
 }
 
 #[async_trait]
@@ -354,19 +402,54 @@ impl MusicProvider for YtMusicProvider {
 
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let url = self.innertube_url("youtubei/v1/browse")?;
-        let body = json!({
-            "context": Self::innertube_context(),
-            "browseId": "FEmusic_liked_videos"
-        });
-        let resp = Self::apply_auth(self.client.post(url), &creds)?
-            .json(&body)
-            .send()
-            .await?;
-        let raw: Value = decode_json(ProviderId::Ytmusic, resp).await?;
+        let track_pages = self.browse_pages(&creds, "FEmusic_liked_videos", 25).await?;
+
+        let mut liked_tracks = Vec::new();
+        let mut liked_artists = Vec::new();
+        let mut seen_track_ids = std::collections::HashSet::new();
+        let mut seen_artist_ids = std::collections::HashSet::new();
+
+        for page in &track_pages {
+            for track in parse_ytm_tracks(page, 5000, true) {
+                if seen_track_ids.insert(track.external_id.clone()) {
+                    liked_tracks.push(track);
+                }
+            }
+            for artist in parse_ytm_artists(page, 1000) {
+                if seen_artist_ids.insert(artist.external_id.clone()) {
+                    liked_artists.push(artist);
+                }
+            }
+        }
+
+        if self.api_base == DEFAULT_API_BASE {
+            if let Ok(artist_pages) = self
+                .browse_pages(&creds, "FEmusic_library_corpus_artists", 15)
+                .await
+            {
+                for page in &artist_pages {
+                    for artist in parse_ytm_artists(page, 1000) {
+                        if seen_artist_ids.insert(artist.external_id.clone()) {
+                            liked_artists.push(artist);
+                        }
+                    }
+                }
+            }
+
+            if liked_artists.is_empty() {
+                for page in &track_pages {
+                    for artist in extract_track_embedded_artists(page) {
+                        if seen_artist_ids.insert(artist.external_id.clone()) {
+                            liked_artists.push(artist);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(UserLibrarySnapshot {
-            liked_tracks: parse_ytm_tracks(&raw, 100, true),
-            liked_artists: parse_ytm_artists(&raw, 50),
+            liked_tracks,
+            liked_artists,
         })
     }
 }
@@ -608,6 +691,74 @@ fn extract_last_thumbnail(item: &Value) -> Option<String> {
         .and_then(|thumb| thumb.get("url"))
         .and_then(|u| u.as_str())
         .map(str::to_owned)
+}
+
+fn extract_ytm_continuation(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("nextContinuationData")
+                .and_then(|v| v.get("continuation"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(tok.to_owned());
+            }
+            if let Some(tok) = map
+                .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                .and_then(|v| v.as_str())
+            {
+                return Some(tok.to_owned());
+            }
+            for child in map.values() {
+                if let Some(tok) = extract_ytm_continuation(child) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(extract_ytm_continuation),
+        _ => None,
+    }
+}
+
+fn extract_track_embedded_artists(raw: &Value) -> Vec<ExternalArtist> {
+    let mut items = Vec::new();
+    collect_responsive_items(raw, &mut items);
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(runs) = item
+            .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for run in runs {
+            let Some(browse_id) = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if !browse_id.starts_with("UC") {
+                continue;
+            }
+            let Some(name) = run.get("text").and_then(|v| v.as_str()).map(str::trim) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            out.push(ExternalArtist {
+                provider: ProviderId::Ytmusic,
+                external_id: browse_id.to_owned(),
+                name: name.to_owned(),
+                avatar_url: None,
+                sample_titles: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 #[derive(Debug, Deserialize)]

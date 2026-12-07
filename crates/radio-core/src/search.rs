@@ -7,10 +7,12 @@ use tracing::warn;
 
 use crate::db::Database;
 use crate::error::CoreError;
-use crate::matcher::{deduplicate_artists, deduplicate_tracks};
+use crate::matcher::{
+    deduplicate_artists, deduplicate_tracks, normalize_label, transliterate_cyrillic,
+};
 use crate::models::{
-    AccountStatus, ExternalArtist, ExternalTrack, ProviderId, ProviderSearchDiagnostic,
-    SearchResultDto,
+    AccountStatus, CanonicalArtist, CanonicalTrack, ExternalArtist, ExternalTrack, ProviderId,
+    ProviderSearchDiagnostic, SearchResultDto,
 };
 use crate::providers::ProviderRegistry;
 
@@ -152,10 +154,160 @@ pub async fn aggregated_search(
 
     Ok(SearchResultDto {
         local_tracks,
-        online_tracks: deduplicate_tracks(raw_tracks),
-        artists: deduplicate_artists(raw_artists),
+        online_tracks: filter_and_rank_tracks(deduplicate_tracks(raw_tracks), trimmed),
+        artists: filter_and_rank_artists(deduplicate_artists(raw_artists), trimmed),
         provider_diagnostics,
     })
+}
+
+fn tokenize_normalized(text: &str) -> Vec<String> {
+    normalize_label(text)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn word_matches_query_token(word: &str, qt: &str) -> bool {
+    if word == qt {
+        return true;
+    }
+    qt.chars().count() >= 4 && word.starts_with(qt)
+}
+
+fn score_track_relevance(track: &CanonicalTrack, query: &str) -> (bool, i32) {
+    let norm_q = normalize_label(query);
+    if norm_q.is_empty() {
+        return (true, 0);
+    }
+    let tr_q = transliterate_cyrillic(&norm_q);
+    let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_owned).collect();
+    let tr_q_tokens: Vec<String> = tr_q.split_whitespace().map(str::to_owned).collect();
+
+    let norm_title = normalize_label(&track.title);
+    let tr_title = transliterate_cyrillic(&norm_title);
+    let norm_artist = normalize_label(&track.artist_names);
+    let tr_artist = transliterate_cyrillic(&norm_artist);
+
+    let title_words = tokenize_normalized(&track.title);
+    let tr_title_words = tokenize_normalized(&tr_title);
+    let mut combined_words = title_words.clone();
+    combined_words.extend(tokenize_normalized(&track.artist_names));
+    let mut tr_combined_words = tr_title_words.clone();
+    tr_combined_words.extend(tokenize_normalized(&tr_artist));
+
+    let all_in_title = q_tokens.iter().zip(tr_q_tokens.iter()).all(|(qt, tqt)| {
+        title_words.iter().any(|w| word_matches_query_token(w, qt))
+            || tr_title_words
+                .iter()
+                .any(|w| word_matches_query_token(w, tqt))
+    });
+    let all_in_combined = q_tokens.iter().zip(tr_q_tokens.iter()).all(|(qt, tqt)| {
+        combined_words
+            .iter()
+            .any(|w| word_matches_query_token(w, qt))
+            || tr_combined_words
+                .iter()
+                .any(|w| word_matches_query_token(w, tqt))
+    });
+
+    let matched_count = q_tokens
+        .iter()
+        .zip(tr_q_tokens.iter())
+        .filter(|(qt, tqt)| {
+            combined_words
+                .iter()
+                .any(|w| word_matches_query_token(w, qt))
+                || tr_combined_words
+                    .iter()
+                    .any(|w| word_matches_query_token(w, tqt))
+        })
+        .count();
+
+    let mut score = i32::try_from(matched_count).unwrap_or(0) * 40;
+    if norm_title == norm_q || tr_title == tr_q {
+        score += 1000;
+    } else if norm_title.contains(&norm_q) || tr_title.contains(&tr_q) {
+        score += 450;
+    }
+    if all_in_title {
+        score += 350;
+    } else if all_in_combined {
+        score += 150;
+    }
+    if norm_artist == norm_q || tr_artist == tr_q {
+        score += 120;
+    }
+    score += i32::try_from(track.sources.len()).unwrap_or(0) * 20;
+
+    (all_in_combined, score)
+}
+
+fn filter_and_rank_tracks(tracks: Vec<CanonicalTrack>, query: &str) -> Vec<CanonicalTrack> {
+    if normalize_label(query).is_empty() || tracks.is_empty() {
+        return tracks;
+    }
+
+    let mut scored: Vec<(bool, i32, CanonicalTrack)> = tracks
+        .into_iter()
+        .map(|track| {
+            let (strict_match, score) = score_track_relevance(&track, query);
+            (strict_match, score, track)
+        })
+        .collect();
+
+    let has_strict = scored.iter().any(|(strict, _, _)| *strict);
+    if has_strict {
+        scored.retain(|(strict, _, _)| *strict);
+    } else {
+        let has_any = scored.iter().any(|(_, score, _)| *score >= 40);
+        if has_any {
+            scored.retain(|(_, score, _)| *score >= 40);
+        }
+    }
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.into_iter().map(|(_, _, track)| track).collect()
+}
+
+fn filter_and_rank_artists(artists: Vec<CanonicalArtist>, query: &str) -> Vec<CanonicalArtist> {
+    let norm_q = normalize_label(query);
+    if norm_q.is_empty() || artists.is_empty() {
+        return artists;
+    }
+    let tr_q = transliterate_cyrillic(&norm_q);
+    let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_owned).collect();
+
+    let mut scored: Vec<(bool, i32, CanonicalArtist)> = artists
+        .into_iter()
+        .map(|artist| {
+            let norm_name = normalize_label(&artist.name);
+            let tr_name = transliterate_cyrillic(&norm_name);
+            let words = tokenize_normalized(&artist.name);
+            let tr_words = tokenize_normalized(&tr_name);
+
+            let all_tokens = q_tokens.iter().all(|qt| {
+                let tqt = transliterate_cyrillic(qt);
+                words.iter().any(|w| word_matches_query_token(w, qt))
+                    || tr_words.iter().any(|w| word_matches_query_token(w, &tqt))
+            });
+            let mut score = i32::try_from(artist.sources.len()).unwrap_or(0) * 10;
+            if norm_name == norm_q || tr_name == tr_q {
+                score += 1000;
+            } else if norm_name.contains(&norm_q) || tr_name.contains(&tr_q) {
+                score += 400;
+            }
+            if all_tokens {
+                score += 200;
+            }
+            (all_tokens, score, artist)
+        })
+        .collect();
+
+    if scored.iter().any(|(strict, _, _)| *strict) {
+        scored.retain(|(strict, _, _)| *strict);
+    }
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.into_iter().map(|(_, _, artist)| artist).collect()
 }
 
 #[cfg(test)]
@@ -293,5 +445,60 @@ mod tests {
         assert_eq!(res.artists.len(), 1);
         assert_eq!(res.artists[0].sources.len(), 2);
         assert_eq!(res.provider_diagnostics.len(), 2);
+    }
+
+    #[test]
+    fn relevance_filtering_prioritizes_exact_title_and_drops_unrelated_hits() {
+        let exact = CanonicalTrack {
+            id: "1".to_owned(),
+            isrc: None,
+            title: "Black Dog".to_owned(),
+            artist_names: "SAMURAI".to_owned(),
+            duration_ms: 264_000,
+            cover_url: None,
+            is_liked: false,
+            sources: vec![crate::models::TrackSourceInfo {
+                provider: ProviderId::Ytmusic,
+                external_id: "yt1".to_owned(),
+                stream_quality: None,
+                is_available: true,
+            }],
+        };
+        let unrelated = CanonicalTrack {
+            id: "2".to_owned(),
+            isrc: None,
+            title: "Never Fade Away".to_owned(),
+            artist_names: "SAMURAI".to_owned(),
+            duration_ms: 191_000,
+            cover_url: None,
+            is_liked: false,
+            sources: vec![],
+        };
+        let snoop = CanonicalTrack {
+            id: "3".to_owned(),
+            isrc: None,
+            title: "Be Nice".to_owned(),
+            artist_names: "Black Eyed Peas, Snoop Dogg".to_owned(),
+            duration_ms: 228_000,
+            cover_url: None,
+            is_liked: false,
+            sources: vec![],
+        };
+        let artist_match = CanonicalTrack {
+            id: "4".to_owned(),
+            isrc: None,
+            title: "Internal Panoramas".to_owned(),
+            artist_names: "The Black Dog".to_owned(),
+            duration_ms: 224_000,
+            cover_url: None,
+            is_liked: false,
+            sources: vec![],
+        };
+
+        let candidates = vec![snoop, unrelated, artist_match, exact];
+        let ranked = filter_and_rank_tracks(candidates, "Black Dog");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].title, "Black Dog");
+        assert_eq!(ranked[1].title, "Internal Panoramas");
     }
 }

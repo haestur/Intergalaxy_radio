@@ -308,11 +308,11 @@ pub fn deduplicate_tracks(external_tracks: Vec<ExternalTrack>) -> Vec<CanonicalT
             }
             canonical.is_liked = canonical.is_liked || ext.is_liked;
 
-            let already_has_source = canonical
+            let already_has_provider = canonical
                 .sources
                 .iter()
-                .any(|s| s.provider == source.provider && s.external_id == source.external_id);
-            if !already_has_source {
+                .any(|s| s.provider == source.provider);
+            if !already_has_provider {
                 canonical.sources.push(source);
             }
         } else {
@@ -531,6 +531,23 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].sources.len(), 2);
         assert_eq!(merged[1].sources.len(), 1);
+    }
+
+    #[test]
+    fn deduplicate_tracks_keeps_single_badge_per_provider() {
+        let vk_a = make_track(ProviderId::Vk, "vk-1", None, "Black Dog", "SAMURAI", 264_000);
+        let vk_b = make_track(ProviderId::Vk, "vk-2", None, "Black Dog", "SAMURAI", 264_000);
+        let yt = make_track(
+            ProviderId::Ytmusic,
+            "yt-1",
+            None,
+            "Black Dog",
+            "SAMURAI",
+            264_000,
+        );
+        let merged = deduplicate_tracks(vec![vk_a, vk_b, yt]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].sources.len(), 2);
     }
 
     #[test]

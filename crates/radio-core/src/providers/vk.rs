@@ -311,11 +311,12 @@ impl VkMusicProvider {
         Ok((html, final_url))
     }
 
-    async fn fetch_al_audio_search(
+    async fn post_al_audio_variants(
         &self,
         creds: &StoredCredentials,
-        query: &str,
+        form_variants: &[&[(&str, &str)]],
         limit: usize,
+        is_liked: bool,
     ) -> Result<(Vec<ExternalTrack>, String), ProviderError> {
         let targets: Vec<(&str, &str)> = if self.web_base == DEFAULT_WEB_BASE {
             vec![
@@ -340,24 +341,6 @@ impl VkMusicProvider {
             };
             let referer = format!("{origin}/audio");
 
-            let form_variants: [&[(&str, &str)]; 2] = [
-                &[
-                    ("act", "section"),
-                    ("al", "1"),
-                    ("claim", "0"),
-                    ("is_loading_all", "1"),
-                    ("section", "search"),
-                    ("q", query),
-                ],
-                &[
-                    ("act", "load_section"),
-                    ("al", "1"),
-                    ("claim", "0"),
-                    ("type", "search"),
-                    ("search_q", query),
-                ],
-            ];
-
             for form in form_variants {
                 let mut req = self
                     .client
@@ -381,7 +364,7 @@ impl VkMusicProvider {
                     notes.push(format!("{origin} HTTP {}", status.as_u16()));
                     continue;
                 }
-                let tracks = parse_al_audio_response(&body, limit, false);
+                let tracks = parse_al_audio_response(&body, limit, is_liked);
                 if !tracks.is_empty() {
                     return Ok((tracks, String::new()));
                 }
@@ -397,6 +380,57 @@ impl VkMusicProvider {
         }
 
         Ok((Vec::new(), notes.join(" | ")))
+    }
+
+    async fn fetch_al_audio_search(
+        &self,
+        creds: &StoredCredentials,
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<ExternalTrack>, String), ProviderError> {
+        let form_variants: [&[(&str, &str)]; 2] = [
+            &[
+                ("act", "section"),
+                ("al", "1"),
+                ("claim", "0"),
+                ("is_loading_all", "1"),
+                ("section", "search"),
+                ("q", query),
+            ],
+            &[
+                ("act", "load_section"),
+                ("al", "1"),
+                ("claim", "0"),
+                ("type", "search"),
+                ("search_q", query),
+            ],
+        ];
+        self.post_al_audio_variants(creds, &form_variants, limit, false)
+            .await
+    }
+
+    async fn fetch_al_audio_library(
+        &self,
+        creds: &StoredCredentials,
+        limit: usize,
+    ) -> Result<Vec<ExternalTrack>, ProviderError> {
+        let form_variants: [&[(&str, &str)]; 2] = [
+            &[
+                ("act", "section"),
+                ("al", "1"),
+                ("claim", "0"),
+                ("is_loading_all", "1"),
+                ("section", "all"),
+            ],
+            &[
+                ("act", "load_section"),
+                ("al", "1"),
+                ("claim", "0"),
+                ("type", "all"),
+            ],
+        ];
+        let (tracks, _) = self.post_al_audio_variants(creds, &form_variants, limit, true).await?;
+        Ok(tracks)
     }
 }
 
@@ -637,23 +671,34 @@ impl MusicProvider for VkMusicProvider {
         limit: u32,
     ) -> Result<Vec<ExternalArtist>, ProviderError> {
         let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await else {
-            return Ok(Vec::new());
-        };
-        let count = limit.clamp(1, 50).to_string();
-        match self
-            .call_method::<VkArtistList>(
-                "audio.searchArtists",
-                &token,
-                is_web,
-                &[("q", query), ("count", &count)],
-            )
-            .await
-        {
-            Ok(list) => Ok(list.items.into_iter().map(Into::into).collect()),
-            Err(_) if !creds.headers.is_empty() => Ok(Vec::new()),
-            Err(err) => Err(err),
+        if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
+            let count = limit.clamp(1, 50).to_string();
+            match self
+                .call_method::<VkArtistList>(
+                    "audio.searchArtists",
+                    &token,
+                    is_web,
+                    &[("q", query), ("count", &count)],
+                )
+                .await
+            {
+                Ok(list) if !list.items.is_empty() => {
+                    return Ok(list.items.into_iter().map(Into::into).collect());
+                }
+                Ok(_) => {}
+                Err(_) if !creds.headers.is_empty() => {}
+                Err(err) => return Err(err),
+            }
         }
+
+        if !creds.headers.is_empty() {
+            let Ok((tracks, _)) = self.fetch_al_audio_search(&creds, query, 25).await else {
+                return Ok(Vec::new());
+            };
+            return Ok(derive_artists_from_tracks(&tracks, Some(query), limit as usize));
+        }
+
+        Ok(Vec::new())
     }
 
     async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
@@ -732,35 +777,105 @@ impl MusicProvider for VkMusicProvider {
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
         let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
         if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
-            if let Ok(list) = self
-                .call_method::<VkAudioList>("audio.get", &token, is_web, &[("count", "100")])
-                .await
-            {
+            let mut api_tracks = Vec::new();
+            let mut offset = 0usize;
+            while offset < 5000 {
+                let offset_str = offset.to_string();
+                let Ok(list) = self
+                    .call_method::<VkAudioList>(
+                        "audio.get",
+                        &token,
+                        is_web,
+                        &[("count", "500"), ("offset", &offset_str)],
+                    )
+                    .await
+                else {
+                    break;
+                };
+                if list.items.is_empty() {
+                    break;
+                }
+                let batch_len = list.items.len();
+                for item in list.items {
+                    let mut track: ExternalTrack = item.into();
+                    track.is_liked = true;
+                    push_unique_track(&mut api_tracks, track);
+                }
+                if batch_len < 500 {
+                    break;
+                }
+                offset += batch_len;
+            }
+            if !api_tracks.is_empty() {
+                let liked_artists = derive_artists_from_tracks(&api_tracks, None, 1000);
                 return Ok(UserLibrarySnapshot {
-                    liked_tracks: list
-                        .items
-                        .into_iter()
-                        .map(|item| {
-                            let mut track: ExternalTrack = item.into();
-                            track.is_liked = true;
-                            track
-                        })
-                        .collect(),
-                    liked_artists: Vec::new(),
+                    liked_tracks: api_tracks,
+                    liked_artists,
                 });
             }
         }
 
-        let (html, _url) = self.fetch_web_audio_html(&creds, None).await?;
-        let mut liked_tracks = parse_data_audio_tracks(&html, 100, true);
+        let mut liked_tracks = self
+            .fetch_al_audio_library(&creds, 5000)
+            .await
+            .unwrap_or_default();
         if liked_tracks.is_empty() {
-            liked_tracks = parse_embedded_json_audio_tracks(&html, 100, true);
+            let (html, _url) = self.fetch_web_audio_html(&creds, None).await?;
+            liked_tracks = parse_data_audio_tracks(&html, 5000, true);
+            if liked_tracks.is_empty() {
+                liked_tracks = parse_embedded_json_audio_tracks(&html, 5000, true);
+            }
         }
+        let liked_artists = derive_artists_from_tracks(&liked_tracks, None, 1000);
         Ok(UserLibrarySnapshot {
             liked_tracks,
-            liked_artists: Vec::new(),
+            liked_artists,
         })
     }
+}
+
+fn derive_artists_from_tracks(
+    tracks: &[ExternalTrack],
+    query_filter: Option<&str>,
+    limit: usize,
+) -> Vec<ExternalArtist> {
+    let clean_query = query_filter.map(|q| q.trim().to_lowercase());
+    let mut out: Vec<ExternalArtist> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for track in tracks {
+        for raw_name in track.artist_names.split(',') {
+            let name = raw_name.trim();
+            if name.is_empty() || name.eq_ignore_ascii_case("unknown") {
+                continue;
+            }
+            let norm = name.to_lowercase();
+            let filtered_out = clean_query
+                .as_ref()
+                .is_some_and(|q| !q.is_empty() && !norm.contains(q) && !q.contains(&norm));
+            if filtered_out {
+                continue;
+            }
+            if let Some(&idx) = index_by_key.get(&norm) {
+                if out[idx].sample_titles.len() < 3
+                    && !out[idx].sample_titles.contains(&track.title)
+                {
+                    out[idx].sample_titles.push(track.title.clone());
+                }
+            } else if out.len() < limit {
+                index_by_key.insert(norm.clone(), out.len());
+                out.push(ExternalArtist {
+                    provider: ProviderId::Vk,
+                    external_id: format!("vk-art:{norm}"),
+                    name: name.to_owned(),
+                    avatar_url: None,
+                    sample_titles: vec![track.title.clone()],
+                });
+            }
+        }
+    }
+
+    out
 }
 
 fn parse_vk_audio_tuple(arr: &[serde_json::Value], is_liked: bool) -> Option<ExternalTrack> {

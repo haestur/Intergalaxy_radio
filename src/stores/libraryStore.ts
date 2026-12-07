@@ -3,11 +3,13 @@ import { tauriApi } from "../api/tauri";
 import type {
   CanonicalArtist,
   CanonicalTrack,
+  ExternalArtist,
   LibraryIndexedEvent,
   PlaylistDto,
   PlaylistItemDto,
   ProviderId,
   SearchResultDto,
+  SyncQueueProgressEvent,
   TrackCandidateDto,
 } from "../api/types";
 
@@ -21,6 +23,7 @@ export interface LibraryState {
   isLoading: boolean;
   isSyncing: boolean;
   lastIndexed: LibraryIndexedEvent | null;
+  syncProgress: SyncQueueProgressEvent;
   error: string | null;
 }
 
@@ -39,6 +42,7 @@ const [libraryState, setLibraryState] = createStore<LibraryState>({
   isLoading: false,
   isSyncing: false,
   lastIndexed: null,
+  syncProgress: { pending: 0, processing: 0, failed: 0 },
   error: null,
 });
 
@@ -47,7 +51,7 @@ export async function loadInitialLibrary(): Promise<void> {
   setLibraryState("error", null);
   try {
     const [likedTracks, artists, playlists] = await Promise.all([
-      tauriApi.getLikedTracks(100, 0),
+      tauriApi.getLikedTracks(10000, 0),
       tauriApi.getArtists(),
       tauriApi.listPlaylists(),
     ]);
@@ -85,13 +89,81 @@ export async function applyLibraryIndexed(event: LibraryIndexedEvent): Promise<v
   setLibraryState("isSyncing", false);
   try {
     const [likedTracks, artists] = await Promise.all([
-      tauriApi.getLikedTracks(100, 0),
+      tauriApi.getLikedTracks(10000, 0),
       tauriApi.getArtists(),
     ]);
     setLibraryState({ likedTracks, artists });
   } catch {
     // Keep partial state if reload fails cleanly.
   }
+}
+
+export async function applySyncQueueProgress(
+  progress: SyncQueueProgressEvent,
+): Promise<void> {
+  setLibraryState("syncProgress", progress);
+  try {
+    const artists = await tauriApi.getArtists();
+    setLibraryState("artists", artists);
+  } catch {
+    // Keep partial state.
+  }
+}
+
+export async function toggleArtistLike(
+  artistId: string,
+  liked: boolean,
+  syncAllProviders = true,
+): Promise<CanonicalArtist | null> {
+  try {
+    const updated = await tauriApi.toggleArtistLike(
+      artistId,
+      liked,
+      syncAllProviders,
+    );
+    setLibraryState("artists", (a) => a.id === updated.id, updated);
+    return updated;
+  } catch (err) {
+    setLibraryState(
+      "error",
+      err instanceof Error ? err.message : "Не удалось лайкнуть артиста",
+    );
+    return null;
+  }
+}
+
+export async function linkArtistSource(
+  artistId: string,
+  provider: ProviderId,
+  externalId: string,
+): Promise<CanonicalArtist | null> {
+  try {
+    const updated = await tauriApi.linkArtistSource(
+      artistId,
+      provider,
+      externalId,
+    );
+    setLibraryState("artists", (a) => a.id === updated.id, updated);
+    return updated;
+  } catch (err) {
+    setLibraryState(
+      "error",
+      err instanceof Error ? err.message : "Не удалось привязать источник",
+    );
+    return null;
+  }
+}
+
+export async function searchArtistCandidates(
+  provider: ProviderId,
+  query: string,
+): Promise<ExternalArtist[]> {
+  return tauriApi.searchArtistCandidates(provider, query);
+}
+
+export async function runSyncQueue(): Promise<void> {
+  const progress = await tauriApi.runSyncQueue();
+  await applySyncQueueProgress(progress);
 }
 
 export async function runSearch(query: string, includeOnline = false): Promise<void> {

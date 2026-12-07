@@ -299,6 +299,19 @@ pub enum ArtistSyncStatus {
     NeedsManualLink,
 }
 
+impl ArtistSyncStatus {
+    /// Returns the database string representation for `artist_sources.sync_status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::Pending => "pending",
+            Self::NotFound => "not_found",
+            Self::NeedsManualLink => "needs_manual_link",
+        }
+    }
+}
+
 /// Artist link and remote like state for a single provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -436,6 +449,72 @@ pub struct ExportedPlaylistItem {
     pub cover_url: Option<String>,
     /// All known provider sources for this track.
     pub sources: Vec<TrackSourceInfo>,
+}
+
+/// Progress snapshot emitted via `sync://queue-updated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncQueueProgressEvent {
+    /// Number of queued tasks waiting to execute.
+    pub pending: usize,
+    /// Number of tasks currently executing.
+    pub processing: usize,
+    /// Number of tasks that failed after max retries.
+    pub failed: usize,
+}
+
+/// Operation kind queued in `sync_queue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncTaskType {
+    /// Propagate an artist like to another provider.
+    LikeArtist,
+    /// Propagate an artist unlike to another provider.
+    UnlikeArtist,
+    /// Propagate a track like to another provider.
+    LikeTrack,
+    /// Propagate a track unlike to another provider.
+    UnlikeTrack,
+}
+
+impl SyncTaskType {
+    /// Database column representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LikeArtist => "like_artist",
+            Self::UnlikeArtist => "unlike_artist",
+            Self::LikeTrack => "like_track",
+            Self::UnlikeTrack => "unlike_track",
+        }
+    }
+
+    /// Parses a database `task_type` string.
+    #[must_use]
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value {
+            "like_artist" => Some(Self::LikeArtist),
+            "unlike_artist" => Some(Self::UnlikeArtist),
+            "like_track" => Some(Self::LikeTrack),
+            "unlike_track" => Some(Self::UnlikeTrack),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent row from `sync_queue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncQueueTask {
+    /// Auto-increment task ID.
+    pub id: i64,
+    /// Task kind.
+    pub task_type: SyncTaskType,
+    /// Target entity ID (artist or track UUID).
+    pub entity_id: String,
+    /// Target streaming provider.
+    pub target_provider: ProviderId,
+    /// Retry counter (`0..=MAX_SYNC_RETRIES`).
+    pub retry_count: u32,
 }
 
 /// Diagnostic status of a single provider during aggregated search.

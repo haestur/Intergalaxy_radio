@@ -6,6 +6,7 @@ import type {
   BrowserAuthResult,
   CanonicalArtist,
   CanonicalTrack,
+  ExternalArtist,
   LibraryIndexedEvent,
   PlayerStateDto,
   PlaylistDto,
@@ -107,6 +108,48 @@ export const tauriApi = {
 
   async toggleTrackLike(trackId: string, liked: boolean): Promise<CanonicalTrack> {
     return invoke<CanonicalTrack>("track_toggle_like", { trackId, liked });
+  },
+
+  async toggleArtistLike(
+    artistId: string,
+    liked: boolean,
+    syncAllProviders = true,
+  ): Promise<CanonicalArtist> {
+    return invoke<CanonicalArtist>("artist_toggle_like", {
+      artistId,
+      liked,
+      syncAllProviders,
+    });
+  },
+
+  async linkArtistSource(
+    artistId: string,
+    provider: ProviderId,
+    externalId: string,
+  ): Promise<CanonicalArtist> {
+    return invoke<CanonicalArtist>("artist_link_source", {
+      artistId,
+      provider,
+      externalId,
+    });
+  },
+
+  async searchArtistCandidates(
+    provider: ProviderId,
+    query: string,
+  ): Promise<ExternalArtist[]> {
+    if (!hasTauriRuntime()) return [];
+    return invoke<ExternalArtist[]>("artist_search_candidates", {
+      provider,
+      query,
+    });
+  },
+
+  async runSyncQueue(): Promise<SyncQueueProgressEvent> {
+    if (!hasTauriRuntime()) {
+      return { pending: 0, processing: 0, failed: 0 };
+    }
+    return invoke<SyncQueueProgressEvent>("sync_queue_run");
   },
 
   async getPlaylistItems(playlistId: string): Promise<PlaylistItemDto[]> {

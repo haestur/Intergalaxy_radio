@@ -5,8 +5,9 @@ use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
 use radio_core::error::{CoreError, ProviderError};
 use radio_core::models::{
-    AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, PlayerStateDto, PlaylistDto,
-    PlaylistItemDto, ProviderDiagnosticReport, ProviderId, SearchResultDto, TrackCandidateDto,
+    AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, ExternalArtist, PlayerStateDto,
+    PlaylistDto, PlaylistItemDto, ProviderDiagnosticReport, ProviderId, SearchResultDto,
+    SyncQueueProgressEvent, TrackCandidateDto,
 };
 use radio_core::player::PlayerController;
 use radio_core::providers::{
@@ -14,7 +15,10 @@ use radio_core::providers::{
     ProviderRegistry,
 };
 use radio_core::search::aggregated_search;
-use radio_core::sync::{list_sync_targets, sync_provider_library, toggle_track_like_everywhere};
+use radio_core::sync::{
+    link_artist_source, list_sync_targets, process_sync_queue_batch, search_artist_candidates,
+    sync_provider_library, toggle_artist_like_and_enqueue, toggle_track_like_everywhere,
+};
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
@@ -118,7 +122,7 @@ pub async fn library_get_liked_tracks(
     limit: u32,
     offset: u32,
 ) -> Result<Vec<CanonicalTrack>, AppError> {
-    let safe_limit = limit.clamp(1, 500);
+    let safe_limit = limit.clamp(1, 50_000);
     state
         .db
         .get_liked_tracks(safe_limit, offset)
@@ -225,6 +229,95 @@ pub async fn track_toggle_like(
     toggle_track_like_everywhere(&state.db, &state.providers, &track_id, liked)
         .await
         .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn artist_toggle_like(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    artist_id: String,
+    liked: bool,
+    sync_all_providers: bool,
+) -> Result<CanonicalArtist, AppError> {
+    let artist = toggle_artist_like_and_enqueue(
+        &state.db,
+        &artist_id,
+        liked,
+        sync_all_providers,
+        now_unix_secs(),
+    )
+    .await
+    .map_err(AppError::from)?;
+
+    if let Ok(prog) = state.db.sync_queue_progress().await {
+        let _ = app.emit("sync://queue-updated", prog);
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_state = app_handle.state::<AppState>();
+        for attempt in 0..8 {
+            let batch_res =
+                process_sync_queue_batch(&app_state.db, &app_state.providers, now_unix_secs())
+                    .await;
+            match batch_res {
+                Ok(prog) => {
+                    let _ = app_handle.emit("sync://queue-updated", prog);
+                    if prog.pending == 0 || attempt == 7 {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "sync_queue batch failed");
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+    });
+
+    Ok(artist)
+}
+
+#[tauri::command]
+pub async fn artist_link_source(
+    state: tauri::State<'_, AppState>,
+    artist_id: String,
+    provider: ProviderId,
+    external_id: String,
+) -> Result<CanonicalArtist, AppError> {
+    link_artist_source(
+        &state.db,
+        &state.providers,
+        &artist_id,
+        provider,
+        &external_id,
+    )
+    .await
+    .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn artist_search_candidates(
+    state: tauri::State<'_, AppState>,
+    provider: ProviderId,
+    query: String,
+) -> Result<Vec<ExternalArtist>, AppError> {
+    search_artist_candidates(&state.providers, provider, &query)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn sync_queue_run(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SyncQueueProgressEvent, AppError> {
+    let prog = process_sync_queue_batch(&state.db, &state.providers, now_unix_secs())
+        .await
+        .map_err(AppError::from)?;
+    let _ = app.emit("sync://queue-updated", prog);
+    Ok(prog)
 }
 
 #[tauri::command]
