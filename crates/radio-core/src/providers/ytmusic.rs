@@ -21,6 +21,11 @@ use super::http::{build_http_client, decode_json, ensure_success, join_url, requ
 use super::MusicProvider;
 
 const DEFAULT_API_BASE: &str = "https://music.youtube.com";
+const BROWSER_UA: &str = concat!(
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ",
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+);
+const YTM_CLIENT_VERSION: &str = "1.20241201.01.00";
 
 /// Adapter for YouTube Music via the Innertube (`youtubei/v1`) API.
 pub struct YtMusicProvider {
@@ -51,7 +56,13 @@ impl YtMusicProvider {
         req: reqwest::RequestBuilder,
         creds: &StoredCredentials,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let mut builder = req;
+        let mut builder = req
+            .header("User-Agent", BROWSER_UA)
+            .header("Accept", "*/*")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-Youtube-Client-Name", "67")
+            .header("X-Youtube-Client-Version", YTM_CLIENT_VERSION);
+
         if let Some(token) = creds
             .access_token
             .as_deref()
@@ -63,20 +74,38 @@ impl YtMusicProvider {
                 provider: ProviderId::Ytmusic,
             });
         }
+
         let mut has_explicit_auth = false;
+        let mut has_origin = false;
+        let mut has_x_origin = false;
         for (k, v) in &creds.headers {
+            if k.eq_ignore_ascii_case("user-agent")
+                || k.eq_ignore_ascii_case("accept-encoding")
+                || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("host")
+            {
+                continue;
+            }
             if k.eq_ignore_ascii_case("authorization") {
                 has_explicit_auth = true;
+            } else if k.eq_ignore_ascii_case("origin") {
+                has_origin = true;
+            } else if k.eq_ignore_ascii_case("x-origin") {
+                has_x_origin = true;
             }
             builder = builder.header(k, v);
         }
 
+        if !has_origin {
+            builder = builder.header("Origin", "https://music.youtube.com");
+        }
+        if !has_x_origin {
+            builder = builder.header("X-Origin", "https://music.youtube.com");
+        }
+
         if !has_explicit_auth && creds.access_token.is_none() {
             if let Some(sapisid_hash) = Self::compute_sapisid_hash(&creds.headers) {
-                builder = builder
-                    .header("Authorization", sapisid_hash)
-                    .header("Origin", "https://music.youtube.com")
-                    .header("X-Origin", "https://music.youtube.com");
+                builder = builder.header("Authorization", sapisid_hash);
             }
         }
         Ok(builder)
@@ -104,7 +133,9 @@ impl YtMusicProvider {
         json!({
             "client": {
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20240101.01.00"
+                "clientVersion": YTM_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
             }
         })
     }

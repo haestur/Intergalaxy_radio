@@ -21,30 +21,48 @@ use super::http::{
 use super::MusicProvider;
 
 const DEFAULT_API_BASE: &str = "https://api.vk.com/method";
+const DEFAULT_WEB_BASE: &str = "https://vk.com";
 const VK_API_VERSION: &str = "5.199";
+const KATE_UA: &str = "KateMobileAndroid/56.1 lite-494 (Android 5.1.1; SDK 22; x86; unknown; en)";
+const BROWSER_UA: &str = concat!(
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 ",
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+);
 
-/// Adapter for VK Music audio API.
+/// Adapter for VK Music API and authenticated VK web sessions.
 pub struct VkMusicProvider {
     client: Client,
     secrets: Arc<dyn SecretStore>,
     api_base: String,
+    web_base: String,
 }
 
 impl VkMusicProvider {
     /// Creates a production [`VkMusicProvider`] pointing to `api.vk.com/method`.
     pub fn new(secrets: Arc<dyn SecretStore>) -> Result<Self, ProviderError> {
-        Self::with_base_url(secrets, DEFAULT_API_BASE)
+        Self::with_base_urls(secrets, DEFAULT_API_BASE, DEFAULT_WEB_BASE)
     }
 
-    /// Creates a [`VkMusicProvider`] with a custom base URL (for `wiremock` tests).
+    /// Creates a [`VkMusicProvider`] with a custom API base URL (for `wiremock` tests).
     pub fn with_base_url(
         secrets: Arc<dyn SecretStore>,
         api_base: impl Into<String>,
+    ) -> Result<Self, ProviderError> {
+        let base = api_base.into();
+        Self::with_base_urls(secrets, base.clone(), base)
+    }
+
+    /// Creates a [`VkMusicProvider`] with custom API and web base URLs.
+    pub fn with_base_urls(
+        secrets: Arc<dyn SecretStore>,
+        api_base: impl Into<String>,
+        web_base: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: build_http_client()?,
             secrets,
             api_base: api_base.into(),
+            web_base: web_base.into(),
         })
     }
 
@@ -63,7 +81,12 @@ impl VkMusicProvider {
                 pairs.append_pair(k, v);
             }
         }
-        let resp = self.client.get(url).send().await?;
+        let resp = self
+            .client
+            .get(url)
+            .header("User-Agent", KATE_UA)
+            .send()
+            .await?;
         let env: VkEnvelope<T> = decode_json(ProviderId::Vk, resp).await?;
         if let Some(err) = env.error {
             if err.error_code == 5 || err.error_code == 1117 {
@@ -96,50 +119,90 @@ impl MusicProvider for VkMusicProvider {
     }
 
     async fn authenticate(&self, payload: AuthPayload) -> Result<AccountProfile, ProviderError> {
-        let (access_token, refresh_token) = match payload {
+        match payload {
             AuthPayload::Token {
                 access_token,
                 refresh_token,
-            } => (access_token, refresh_token),
-            AuthPayload::OAuthCode { .. } | AuthPayload::SessionHeaders { .. } => {
-                return Err(ProviderError::AuthExpired {
+            } => {
+                let users: Vec<VkUser> = self.call_method("users.get", &access_token, &[]).await?;
+                let user = users.into_iter().next().ok_or(ProviderError::AuthExpired {
                     provider: ProviderId::Vk,
-                });
+                })?;
+
+                let uid = user.id.to_string();
+                let full_name = format!("{} {}", user.first_name, user.last_name);
+                let display_name = Some(full_name.trim().to_owned());
+
+                let creds = StoredCredentials {
+                    access_token: Some(access_token),
+                    refresh_token,
+                    external_user_id: Some(uid.clone()),
+                    ..StoredCredentials::default()
+                };
+                save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
+                    .await
+                    .map_err(|err| ProviderError::InvalidResponse {
+                        provider: ProviderId::Vk,
+                        details: format!("secret save failed: {err}"),
+                    })?;
+
+                info!(provider = "vk", "authenticated vk music account");
+                Ok(AccountProfile {
+                    external_user_id: uid,
+                    display_name,
+                })
             }
-        };
+            AuthPayload::SessionHeaders { headers } => {
+                if headers.is_empty() {
+                    return Err(ProviderError::AuthExpired {
+                        provider: ProviderId::Vk,
+                    });
+                }
 
-        let users: Vec<VkUser> = self.call_method("users.get", &access_token, &[]).await?;
-        let user = users.into_iter().next().ok_or(ProviderError::AuthExpired {
-            provider: ProviderId::Vk,
-        })?;
+                let url = join_url(ProviderId::Vk, &self.web_base, "feed")?;
+                let mut req = self.client.get(url).header("User-Agent", BROWSER_UA);
+                for (k, v) in &headers {
+                    req = req.header(k, v);
+                }
+                let resp = req.send().await?;
+                let final_path = resp.url().path().to_owned();
+                if !resp.status().is_success() || final_path.contains("login") {
+                    return Err(ProviderError::AuthExpired {
+                        provider: ProviderId::Vk,
+                    });
+                }
 
-        let uid = user.id.to_string();
-        let full_name = format!("{} {}", user.first_name, user.last_name);
-        let display_name = Some(full_name.trim().to_owned());
+                let creds = StoredCredentials {
+                    headers,
+                    external_user_id: Some("vk-web".to_owned()),
+                    ..StoredCredentials::default()
+                };
+                save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
+                    .await
+                    .map_err(|err| ProviderError::InvalidResponse {
+                        provider: ProviderId::Vk,
+                        details: format!("secret save failed: {err}"),
+                    })?;
 
-        let creds = StoredCredentials {
-            access_token: Some(access_token),
-            refresh_token,
-            external_user_id: Some(uid.clone()),
-            ..StoredCredentials::default()
-        };
-        save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
-            .await
-            .map_err(|err| ProviderError::InvalidResponse {
+                info!(provider = "vk", "authenticated vk web session");
+                Ok(AccountProfile {
+                    external_user_id: "vk-web".to_owned(),
+                    display_name: Some("VK Музыка (браузер)".to_owned()),
+                })
+            }
+            AuthPayload::OAuthCode { .. } => Err(ProviderError::AuthExpired {
                 provider: ProviderId::Vk,
-                details: format!("secret save failed: {err}"),
-            })?;
-
-        info!(provider = "vk", "authenticated vk music account");
-        Ok(AccountProfile {
-            external_user_id: uid,
-            display_name,
-        })
+            }),
+        }
     }
 
     async fn refresh_session(&self) -> Result<(), ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        let _ = require_access_token(ProviderId::Vk, &creds)?;
+        if creds.access_token.is_none() && creds.headers.is_empty() {
+            return Err(ProviderError::AuthExpired {
+                provider: ProviderId::Vk,
+            });
+        }
         Ok(())
     }
 

@@ -39,8 +39,6 @@ use crate::error::AppError;
 
 #[cfg(desktop)]
 const DEFAULT_YANDEX_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
-#[cfg(desktop)]
-const DEFAULT_VK_CLIENT_ID: &str = "6287487";
 
 /// Event payload emitted on `auth://browser-completed` once browser login finishes.
 #[derive(Debug, Clone, Serialize)]
@@ -89,12 +87,7 @@ pub async fn start_browser_auth(
                 "https://oauth.yandex.ru/authorize?response_type=token&client_id={cid}&force_confirm=yes"
             )
         }
-        ProviderId::Vk => {
-            let cid = clean_client_id.unwrap_or(DEFAULT_VK_CLIENT_ID);
-            format!(
-                "https://oauth.vk.com/authorize?client_id={cid}&scope=audio,offline&redirect_uri=https://oauth.vk.com/blank.html&display=page&response_type=token&v=5.199"
-            )
-        }
+        ProviderId::Vk => "https://vk.com/music".to_owned(),
         ProviderId::Ytmusic => "https://music.youtube.com".to_owned(),
         ProviderId::Soundcloud => "https://soundcloud.com/signin".to_owned(),
         ProviderId::Apple => "https://music.apple.com".to_owned(),
@@ -134,7 +127,7 @@ pub async fn start_browser_auth(
         .inner_size(520.0, 720.0)
         .incognito(true)
         .on_navigation(move |url| {
-            if matches!(provider, ProviderId::Yandex | ProviderId::Vk) {
+            if provider == ProviderId::Yandex {
                 if let Some(token) = extract_oauth_token_from_url(url) {
                     if !completed_for_nav.swap(true, Ordering::SeqCst) {
                         let app_handle = app_for_nav.clone();
@@ -165,7 +158,7 @@ pub async fn start_browser_auth(
             }
             let url = payload.url();
 
-            if matches!(provider, ProviderId::Yandex | ProviderId::Vk) {
+            if provider == ProviderId::Yandex {
                 if let Some(token) = extract_oauth_token_from_url(url) {
                     if !completed_for_load.swap(true, Ordering::SeqCst) {
                         let app_handle = app_for_load.clone();
@@ -191,8 +184,15 @@ pub async fn start_browser_auth(
 
             let maybe_payload = match provider {
                 ProviderId::Ytmusic => {
-                    if url.host_str().is_some_and(|h| h.ends_with("youtube.com")) {
+                    if url.host_str() == Some("music.youtube.com") {
                         extract_ytmusic_headers(&window)
+                    } else {
+                        None
+                    }
+                }
+                ProviderId::Vk => {
+                    if url.host_str() == Some("vk.com") && !url.path().contains("login") {
+                        extract_vk_headers(&window)
                     } else {
                         None
                     }
@@ -224,7 +224,7 @@ pub async fn start_browser_auth(
                         None
                     }
                 }
-                ProviderId::Yandex | ProviderId::Vk | ProviderId::Spotify => None,
+                ProviderId::Yandex | ProviderId::Spotify => None,
             };
 
             if let Some(auth_payload) = maybe_payload {
@@ -470,29 +470,82 @@ fn extract_cookie_token(
 }
 
 #[cfg(desktop)]
+fn build_cookie_header(pairs: impl IntoIterator<Item = (String, String)>) -> Option<String> {
+    let cookie_header = pairs
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let clean_name = name.trim();
+            let clean_val = sanitize_header_value(&value);
+            if clean_name.is_empty() || clean_val.is_empty() {
+                None
+            } else {
+                Some(format!("{clean_name}={clean_val}"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    if cookie_header.is_empty() {
+        None
+    } else {
+        Some(cookie_header)
+    }
+}
+
+#[cfg(desktop)]
 fn extract_ytmusic_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
     let ytm_url = Url::parse("https://music.youtube.com").ok()?;
     let cookies = window.cookies_for_url(ytm_url).ok()?;
     let has_sapisid = cookies.iter().any(|c| {
         (c.name() == "SAPISID" || c.name() == "__Secure-3PAPISID") && !c.value().trim().is_empty()
     });
-    if !has_sapisid {
+    let has_sid = cookies.iter().any(|c| {
+        (c.name() == "SID" || c.name() == "__Secure-3PSID") && !c.value().trim().is_empty()
+    });
+    if !has_sapisid || !has_sid {
         return None;
     }
 
-    let cookie_header = cookies
-        .into_iter()
-        .map(|c| format!("{}={}", c.name(), c.value()))
-        .collect::<Vec<_>>()
-        .join("; ");
-
+    let cookie_header = build_cookie_header(
+        cookies
+            .into_iter()
+            .map(|c| (c.name().to_owned(), c.value().to_owned())),
+    )?;
     let headers = HashMap::from([
         ("Cookie".to_owned(), cookie_header),
         ("X-Goog-AuthUser".to_owned(), "0".to_owned()),
-        ("Origin".to_owned(), "https://music.youtube.com".to_owned()),
     ]);
 
     Some(AuthPayload::SessionHeaders { headers })
+}
+
+#[cfg(desktop)]
+fn extract_vk_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
+    let vk_url = Url::parse("https://vk.com").ok()?;
+    let cookies = window.cookies_for_url(vk_url).ok()?;
+    let has_remixsid = cookies
+        .iter()
+        .any(|c| c.name() == "remixsid" && !c.value().trim().is_empty());
+    if !has_remixsid {
+        return None;
+    }
+
+    let cookie_header = build_cookie_header(
+        cookies
+            .into_iter()
+            .map(|c| (c.name().to_owned(), c.value().to_owned())),
+    )?;
+    let headers = HashMap::from([("Cookie".to_owned(), cookie_header)]);
+    Some(AuthPayload::SessionHeaders { headers })
+}
+
+#[cfg(desktop)]
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != '\r' && c != '\n')
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 #[cfg(desktop)]

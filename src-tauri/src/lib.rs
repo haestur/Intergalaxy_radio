@@ -32,7 +32,7 @@ pub fn run() {
             let db = tauri::async_runtime::block_on(Database::connect(&db_path))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
-            let secrets: Arc<dyn SecretStore> = Arc::new(PlatformSecretStore::new());
+            let secrets: Arc<dyn SecretStore> = Arc::new(PlatformSecretStore::new(&data_dir));
             let providers = ProviderRegistry::with_default_providers(Arc::clone(&secrets))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 

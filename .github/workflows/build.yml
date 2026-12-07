@@ -161,9 +161,50 @@ jobs:
           npx tauri android init --ci
           npx tauri android build --apk --ci --target aarch64 armv7
 
+      - name: Align and sign Android APK
+        run: |
+          UNSIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk"
+          ALIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-aligned.apk"
+          SIGNED_APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/intergalactic-radio-signed.apk"
+
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            echo "Expected unsigned APK not found at $UNSIGNED_APK"
+            find src-tauri/gen/android/app/build/outputs/apk -type f
+            exit 1
+          fi
+
+          KEYSTORE_PATH="/tmp/release.keystore"
+          KEYSTORE_PASS="intergalactic-ci-keystore"
+          KEY_ALIAS="intergalactic"
+
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_PATH"
+            KEYSTORE_PASS="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"
+            KEY_ALIAS="${{ secrets.ANDROID_KEY_ALIAS }}"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$KEYSTORE_PASS" \
+              -keypass "$KEYSTORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Intergalactic Radio, OU=App, O=Intergalactic, L=Space, S=Orbit, C=RU"
+          fi
+
+          "${ANDROID_HOME}/build-tools/34.0.0/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:${KEYSTORE_PASS}" \
+            --key-pass "pass:${KEYSTORE_PASS}" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify "$SIGNED_APK"
+          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: src-tauri/gen/android/app/build/outputs/apk/universal/release/intergalactic-radio-signed.apk
           if-no-files-found: warn
