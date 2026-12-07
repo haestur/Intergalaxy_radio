@@ -361,17 +361,18 @@ async fn vk_web_session_auth_and_audio_search() {
         .mount(&server)
         .await;
 
-    let headers = std::collections::HashMap::from([(
-        "Cookie".to_owned(),
-        "remixsid=abc123".to_owned(),
-    )]);
+    let headers =
+        std::collections::HashMap::from([("Cookie".to_owned(), "remixsid=abc123".to_owned())]);
     let profile = provider
         .authenticate(AuthPayload::SessionHeaders { headers })
         .await
         .expect("vk web session auth");
     assert_eq!(profile.external_user_id, "vk-web");
 
-    let tracks = provider.search_tracks("Алиса", 5).await.expect("vk web search");
+    let tracks = provider
+        .search_tracks("Алиса", 5)
+        .await
+        .expect("vk web search");
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].title, "Трасса Е-95");
     assert_eq!(tracks[0].artist_names, "Алиса");

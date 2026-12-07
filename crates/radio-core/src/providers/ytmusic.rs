@@ -570,10 +570,7 @@ fn extract_secondary_track_meta(item: &Value) -> (String, u64) {
         if has_artist_endpoint {
             artists.push(trimmed.to_owned());
         } else if artists.is_empty()
-            && !matches!(
-                trimmed,
-                "Song" | "Video" | "Песня" | "Видео" | "Episode"
-            )
+            && !matches!(trimmed, "Song" | "Video" | "Песня" | "Видео" | "Episode")
             && !trimmed.ends_with("plays")
             && !trimmed.ends_with("views")
         {
@@ -684,10 +681,9 @@ mod tests {
 
     #[test]
     fn parses_real_innertube_music_shelf_search_payload() {
-        let payload: Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/ytmusic_search.json"
-        ))
-        .expect("parse fixture");
+        let payload: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/ytmusic_search.json"))
+                .expect("parse fixture");
 
         let tracks = parse_ytm_tracks(&payload, 10, false);
         assert_eq!(tracks.len(), 1);

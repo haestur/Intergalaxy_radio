@@ -487,10 +487,7 @@ fn extract_cookie_auth_for_provider(
         }
         ProviderId::Vk => {
             let on_vk_host = url.host_str().is_some_and(|h| {
-                h == "vk.com"
-                    || h.ends_with(".vk.com")
-                    || h == "vk.ru"
-                    || h.ends_with(".vk.ru")
+                h == "vk.com" || h.ends_with(".vk.com") || h == "vk.ru" || h.ends_with(".vk.ru")
             });
             if on_vk_host && !url.path().contains("login") {
                 extract_vk_headers(window)
@@ -499,7 +496,10 @@ fn extract_cookie_auth_for_provider(
             }
         }
         ProviderId::Soundcloud => {
-            if url.host_str().is_some_and(|h| h.ends_with("soundcloud.com")) {
+            if url
+                .host_str()
+                .is_some_and(|h| h.ends_with("soundcloud.com"))
+            {
                 extract_cookie_token(window, url, "oauth_token").map(|tok| AuthPayload::Token {
                     access_token: tok,
                     refresh_token: None,
