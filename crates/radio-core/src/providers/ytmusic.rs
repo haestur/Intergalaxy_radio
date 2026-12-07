@@ -139,6 +139,12 @@ impl YtMusicProvider {
             }
         })
     }
+
+    fn innertube_url(&self, endpoint: &str) -> Result<url::Url, ProviderError> {
+        let mut url = join_url(ProviderId::Ytmusic, &self.api_base, endpoint)?;
+        url.query_pairs_mut().append_pair("prettyPrint", "false");
+        Ok(url)
+    }
 }
 
 #[async_trait]
@@ -175,25 +181,18 @@ impl MusicProvider for YtMusicProvider {
             }
         };
 
-        let url = join_url(
-            ProviderId::Ytmusic,
-            &self.api_base,
-            "youtubei/v1/account/account_menu",
-        )?;
+        let url = self.innertube_url("youtubei/v1/account/account_menu")?;
         let body = json!({ "context": Self::innertube_context() });
         let req = Self::apply_auth(self.client.post(url), &creds)?.json(&body);
         let resp = req.send().await?;
         let parsed: Value = decode_json(ProviderId::Ytmusic, resp).await?;
 
         let pointer = concat!(
-            "/openPopupAction/popup/multiPageMenuRenderer/header/",
+            "/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/",
             "activeAccountHeaderRenderer/accountName/runs/0/text"
         );
         let display_name = parsed
-            .get("actions")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|a| a.pointer(pointer))
+            .pointer(pointer)
             .and_then(|t| t.as_str())
             .map(str::to_owned)
             .or_else(|| Some("YouTube Music".to_owned()));
@@ -230,7 +229,7 @@ impl MusicProvider for YtMusicProvider {
         limit: u32,
     ) -> Result<Vec<ExternalTrack>, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let url = join_url(ProviderId::Ytmusic, &self.api_base, "youtubei/v1/search")?;
+        let url = self.innertube_url("youtubei/v1/search")?;
         let body = json!({
             "context": Self::innertube_context(),
             "query": query,
@@ -240,23 +239,8 @@ impl MusicProvider for YtMusicProvider {
             .json(&body)
             .send()
             .await?;
-        let parsed: YtmSimpleSearchResponse = decode_json(ProviderId::Ytmusic, resp).await?;
-        Ok(parsed
-            .tracks
-            .into_iter()
-            .take(limit as usize)
-            .map(|t| ExternalTrack {
-                provider: ProviderId::Ytmusic,
-                external_id: t.video_id,
-                isrc: None,
-                title: t.title,
-                artist_names: t.artists.join(", "),
-                duration_ms: t.duration_seconds.saturating_mul(1000),
-                cover_url: t.thumbnail_url,
-                stream_quality: Some("opus_251".to_owned()),
-                is_liked: false,
-            })
-            .collect())
+        let raw: Value = decode_json(ProviderId::Ytmusic, resp).await?;
+        Ok(parse_ytm_tracks(&raw, limit as usize, false))
     }
 
     async fn search_artists(
@@ -265,7 +249,7 @@ impl MusicProvider for YtMusicProvider {
         limit: u32,
     ) -> Result<Vec<ExternalArtist>, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let url = join_url(ProviderId::Ytmusic, &self.api_base, "youtubei/v1/search")?;
+        let url = self.innertube_url("youtubei/v1/search")?;
         let body = json!({
             "context": Self::innertube_context(),
             "query": query,
@@ -275,24 +259,13 @@ impl MusicProvider for YtMusicProvider {
             .json(&body)
             .send()
             .await?;
-        let parsed: YtmSimpleSearchResponse = decode_json(ProviderId::Ytmusic, resp).await?;
-        Ok(parsed
-            .artists
-            .into_iter()
-            .take(limit as usize)
-            .map(|a| ExternalArtist {
-                provider: ProviderId::Ytmusic,
-                external_id: a.browse_id,
-                name: a.name,
-                avatar_url: a.thumbnail_url,
-                sample_titles: Vec::new(),
-            })
-            .collect())
+        let raw: Value = decode_json(ProviderId::Ytmusic, resp).await?;
+        Ok(parse_ytm_artists(&raw, limit as usize))
     }
 
     async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let url = join_url(ProviderId::Ytmusic, &self.api_base, "youtubei/v1/player")?;
+        let url = self.innertube_url("youtubei/v1/player")?;
         let body = json!({
             "context": Self::innertube_context(),
             "videoId": external_id
@@ -308,7 +281,6 @@ impl MusicProvider for YtMusicProvider {
             .map(|s| s.adaptive_formats)
             .unwrap_or_default();
 
-        // Prefer Opus 251 or AAC 140 audio-only stream with direct URL.
         let selected = formats
             .into_iter()
             .filter(|f| {
@@ -349,7 +321,7 @@ impl MusicProvider for YtMusicProvider {
         } else {
             "youtubei/v1/like/removelike"
         };
-        let url = join_url(ProviderId::Ytmusic, &self.api_base, endpoint)?;
+        let url = self.innertube_url(endpoint)?;
         let body = json!({
             "context": Self::innertube_context(),
             "target": { "videoId": external_id }
@@ -368,7 +340,7 @@ impl MusicProvider for YtMusicProvider {
         } else {
             "youtubei/v1/subscription/unsubscribe"
         };
-        let url = join_url(ProviderId::Ytmusic, &self.api_base, endpoint)?;
+        let url = self.innertube_url(endpoint)?;
         let body = json!({
             "context": Self::innertube_context(),
             "channelIds": [external_id]
@@ -382,7 +354,7 @@ impl MusicProvider for YtMusicProvider {
 
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let url = join_url(ProviderId::Ytmusic, &self.api_base, "youtubei/v1/browse")?;
+        let url = self.innertube_url("youtubei/v1/browse")?;
         let body = json!({
             "context": Self::innertube_context(),
             "browseId": "FEmusic_liked_videos"
@@ -391,11 +363,21 @@ impl MusicProvider for YtMusicProvider {
             .json(&body)
             .send()
             .await?;
-        let parsed: YtmSimpleSearchResponse = decode_json(ProviderId::Ytmusic, resp).await?;
+        let raw: Value = decode_json(ProviderId::Ytmusic, resp).await?;
         Ok(UserLibrarySnapshot {
-            liked_tracks: parsed
-                .tracks
+            liked_tracks: parse_ytm_tracks(&raw, 100, true),
+            liked_artists: parse_ytm_artists(&raw, 50),
+        })
+    }
+}
+
+fn parse_ytm_tracks(raw: &Value, limit: usize, is_liked: bool) -> Vec<ExternalTrack> {
+    if let Some(arr) = raw.get("tracks").and_then(|v| v.as_array()) {
+        let cloned = Value::Array(arr.clone());
+        if let Ok(items) = serde_json::from_value::<Vec<YtmSimpleTrack>>(cloned) {
+            return items
                 .into_iter()
+                .take(limit)
                 .map(|t| ExternalTrack {
                     provider: ProviderId::Ytmusic,
                     external_id: t.video_id,
@@ -405,12 +387,34 @@ impl MusicProvider for YtMusicProvider {
                     duration_ms: t.duration_seconds.saturating_mul(1000),
                     cover_url: t.thumbnail_url,
                     stream_quality: Some("opus_251".to_owned()),
-                    is_liked: true,
+                    is_liked,
                 })
-                .collect(),
-            liked_artists: parsed
-                .artists
+                .collect();
+        }
+    }
+
+    let mut items = Vec::new();
+    collect_responsive_items(raw, &mut items);
+
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(track) = parse_responsive_track(item, is_liked) {
+            out.push(track);
+        }
+    }
+    out
+}
+
+fn parse_ytm_artists(raw: &Value, limit: usize) -> Vec<ExternalArtist> {
+    if let Some(arr) = raw.get("artists").and_then(|v| v.as_array()) {
+        if let Ok(items) = serde_json::from_value::<Vec<YtmSimpleArtist>>(Value::Array(arr.clone()))
+        {
+            return items
                 .into_iter()
+                .take(limit)
                 .map(|a| ExternalArtist {
                     provider: ProviderId::Ytmusic,
                     external_id: a.browse_id,
@@ -418,23 +422,198 @@ impl MusicProvider for YtMusicProvider {
                     avatar_url: a.thumbnail_url,
                     sample_titles: Vec::new(),
                 })
-                .collect(),
-        })
+                .collect();
+        }
+    }
+
+    let mut items = Vec::new();
+    collect_responsive_items(raw, &mut items);
+
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= limit {
+            break;
+        }
+        if let Some(artist) = parse_responsive_artist(item) {
+            out.push(artist);
+        }
+    }
+    out
+}
+
+fn collect_responsive_items<'a>(value: &'a Value, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                out.push(item);
+            }
+            for child in map.values() {
+                collect_responsive_items(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_responsive_items(child, out);
+            }
+        }
+        _ => {}
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct YtmSimpleSearchResponse {
-    #[serde(default)]
-    tracks: Vec<YtmTrackItem>,
-    #[serde(default)]
-    artists: Vec<YtmArtistItem>,
+fn parse_responsive_track(item: &Value, is_liked: bool) -> Option<ExternalTrack> {
+    let overlay_ptr = concat!(
+        "/overlay/musicItemThumbnailOverlayRenderer/content/",
+        "musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId"
+    );
+    let flex_ptr = concat!(
+        "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/",
+        "text/runs/0/navigationEndpoint/watchEndpoint/videoId"
+    );
+    let video_id = item
+        .pointer("/playlistItemData/videoId")
+        .or_else(|| item.pointer(overlay_ptr))
+        .or_else(|| item.pointer(flex_ptr))
+        .or_else(|| item.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+        .and_then(|v| v.as_str())?
+        .to_owned();
+
+    let title = extract_flex_column_text(item, 0)?;
+    let (artist_names, mut duration_ms) = extract_secondary_track_meta(item);
+    if duration_ms == 0 {
+        if let Some(fixed_text) = item
+            .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+            .and_then(|v| v.as_str())
+        {
+            duration_ms = parse_duration_ms(fixed_text).unwrap_or(0);
+        }
+    }
+
+    Some(ExternalTrack {
+        provider: ProviderId::Ytmusic,
+        external_id: video_id,
+        isrc: None,
+        title,
+        artist_names,
+        duration_ms,
+        cover_url: extract_last_thumbnail(item),
+        stream_quality: Some("opus_251".to_owned()),
+        is_liked,
+    })
+}
+
+fn parse_responsive_artist(item: &Value) -> Option<ExternalArtist> {
+    let flex_ptr = concat!(
+        "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/",
+        "text/runs/0/navigationEndpoint/browseEndpoint/browseId"
+    );
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .or_else(|| item.pointer(flex_ptr))
+        .and_then(|v| v.as_str())?
+        .to_owned();
+
+    let name = extract_flex_column_text(item, 0)?;
+    Some(ExternalArtist {
+        provider: ProviderId::Ytmusic,
+        external_id: browse_id,
+        name,
+        avatar_url: extract_last_thumbnail(item),
+        sample_titles: Vec::new(),
+    })
+}
+
+fn extract_flex_column_text(item: &Value, index: usize) -> Option<String> {
+    let runs = item
+        .pointer(&format!(
+            "/flexColumns/{index}/musicResponsiveListItemFlexColumnRenderer/text/runs"
+        ))
+        .and_then(|v| v.as_array())?;
+    let text: String = runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+        .collect();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn extract_secondary_track_meta(item: &Value) -> (String, u64) {
+    let Some(runs) = item
+        .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .and_then(|v| v.as_array())
+    else {
+        return (String::new(), 0);
+    };
+
+    let mut artists = Vec::new();
+    let mut duration_ms = 0u64;
+
+    for run in runs {
+        let Some(text) = run.get("text").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed == "•" || trimmed == "," || trimmed == "&" {
+            continue;
+        }
+        if let Some(ms) = parse_duration_ms(trimmed) {
+            duration_ms = ms;
+            continue;
+        }
+        let has_artist_endpoint = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id.starts_with("UC"));
+        if has_artist_endpoint {
+            artists.push(trimmed.to_owned());
+        } else if artists.is_empty()
+            && !matches!(
+                trimmed,
+                "Song" | "Video" | "Песня" | "Видео" | "Episode"
+            )
+            && !trimmed.ends_with("plays")
+            && !trimmed.ends_with("views")
+        {
+            artists.push(trimmed.to_owned());
+        }
+    }
+
+    (artists.join(", "), duration_ms)
+}
+
+fn parse_duration_ms(text: &str) -> Option<u64> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            let mins = m.parse::<u64>().ok()?;
+            let secs = s.parse::<u64>().ok()?;
+            Some((mins * 60 + secs) * 1000)
+        }
+        [h, m, s] => {
+            let hrs = h.parse::<u64>().ok()?;
+            let mins = m.parse::<u64>().ok()?;
+            let secs = s.parse::<u64>().ok()?;
+            Some((hrs * 3600 + mins * 60 + secs) * 1000)
+        }
+        _ => None,
+    }
+}
+
+fn extract_last_thumbnail(item: &Value) -> Option<String> {
+    item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.last())
+        .and_then(|thumb| thumb.get("url"))
+        .and_then(|u| u.as_str())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct YtmTrackItem {
+struct YtmSimpleTrack {
     video_id: String,
     title: String,
     #[serde(default)]
@@ -446,7 +625,7 @@ struct YtmTrackItem {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct YtmArtistItem {
+struct YtmSimpleArtist {
     browse_id: String,
     name: String,
     thumbnail_url: Option<String>,
@@ -501,5 +680,24 @@ mod tests {
         let auth = YtMusicProvider::compute_sapisid_hash(&headers).expect("sapisid hash");
         assert!(auth.starts_with("SAPISIDHASH "));
         assert!(auth.contains('_'));
+    }
+
+    #[test]
+    fn parses_real_innertube_music_shelf_search_payload() {
+        let payload: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/ytmusic_search.json"
+        ))
+        .expect("parse fixture");
+
+        let tracks = parse_ytm_tracks(&payload, 10, false);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].external_id, "ytm-vid-1");
+        assert_eq!(tracks[0].title, "Orbital Drift");
+        assert_eq!(tracks[0].artist_names, "Solaris");
+        assert_eq!(tracks[0].duration_ms, 195_000);
+        assert_eq!(
+            tracks[0].cover_url.as_deref(),
+            Some("https://i.ytimg.com/vi/ytm-vid-1/hqdefault.jpg")
+        );
     }
 }

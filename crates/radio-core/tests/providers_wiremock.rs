@@ -347,6 +347,37 @@ async fn vk_auth_search_and_401_error() {
 }
 
 #[tokio::test]
+async fn vk_web_session_auth_and_audio_search() {
+    let server = MockServer::start().await;
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let provider = VkMusicProvider::with_base_url(secrets, server.uri()).expect("vk web");
+
+    let html = r#"
+    <div class="audio_item" data-audio="[888,777,&quot;&quot;,&quot;Трасса Е-95&quot;,&quot;Алиса&quot;,215]"></div>
+    "#;
+    Mock::given(method("GET"))
+        .and(path("/audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+
+    let headers = std::collections::HashMap::from([(
+        "Cookie".to_owned(),
+        "remixsid=abc123".to_owned(),
+    )]);
+    let profile = provider
+        .authenticate(AuthPayload::SessionHeaders { headers })
+        .await
+        .expect("vk web session auth");
+    assert_eq!(profile.external_user_id, "vk-web");
+
+    let tracks = provider.search_tracks("Алиса", 5).await.expect("vk web search");
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].title, "Трасса Е-95");
+    assert_eq!(tracks[0].artist_names, "Алиса");
+}
+
+#[tokio::test]
 async fn soundcloud_auth_search_and_transcoding_stream() {
     let server = MockServer::start().await;
     let secrets = Arc::new(InMemorySecretStore::new());

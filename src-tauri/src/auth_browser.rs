@@ -119,6 +119,10 @@ pub async fn start_browser_auth(
 
     let app_for_close = app.clone();
     let completed_for_close = Arc::clone(&completed);
+    let app_for_poll = app.clone();
+    let label_for_poll = window_label.clone();
+    let completed_for_poll = Arc::clone(&completed);
+    let dev_jwt_for_poll = clean_dev_jwt.clone();
 
     let title = format!("Вход — {}", provider_title(provider));
 
@@ -182,50 +186,12 @@ pub async fn start_browser_auth(
                 }
             }
 
-            let maybe_payload = match provider {
-                ProviderId::Ytmusic => {
-                    if url.host_str() == Some("music.youtube.com") {
-                        extract_ytmusic_headers(&window)
-                    } else {
-                        None
-                    }
-                }
-                ProviderId::Vk => {
-                    if url.host_str() == Some("vk.com") && !url.path().contains("login") {
-                        extract_vk_headers(&window)
-                    } else {
-                        None
-                    }
-                }
-                ProviderId::Soundcloud => {
-                    if url
-                        .host_str()
-                        .is_some_and(|h| h.ends_with("soundcloud.com"))
-                    {
-                        extract_cookie_token(&window, url, "oauth_token").map(|tok| {
-                            AuthPayload::Token {
-                                access_token: tok,
-                                refresh_token: None,
-                            }
-                        })
-                    } else {
-                        None
-                    }
-                }
-                ProviderId::Apple => {
-                    if url.host_str().is_some_and(|h| h.ends_with("apple.com")) {
-                        extract_cookie_token(&window, url, "media-user-token").map(|tok| {
-                            AuthPayload::Token {
-                                access_token: tok,
-                                refresh_token: dev_jwt_for_load.clone(),
-                            }
-                        })
-                    } else {
-                        None
-                    }
-                }
-                ProviderId::Yandex | ProviderId::Spotify => None,
-            };
+            let maybe_payload = extract_cookie_auth_for_provider(
+                &window,
+                url,
+                provider,
+                dev_jwt_for_load.as_deref(),
+            );
 
             if let Some(auth_payload) = maybe_payload {
                 if !completed_for_load.swap(true, Ordering::SeqCst) {
@@ -263,6 +229,41 @@ pub async fn start_browser_auth(
             );
         }
     });
+
+    if matches!(
+        provider,
+        ProviderId::Vk | ProviderId::Ytmusic | ProviderId::Soundcloud | ProviderId::Apple
+    ) {
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(900));
+            for _ in 0..200 {
+                interval.tick().await;
+                if completed_for_poll.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(win) = app_for_poll.get_webview_window(&label_for_poll) else {
+                    break;
+                };
+                let Ok(current_url) = win.url() else {
+                    continue;
+                };
+                let maybe_payload = extract_cookie_auth_for_provider(
+                    &win,
+                    &current_url,
+                    provider,
+                    dev_jwt_for_poll.as_deref(),
+                );
+
+                if let Some(auth_payload) = maybe_payload {
+                    if !completed_for_poll.swap(true, Ordering::SeqCst) {
+                        let _ = win.close();
+                        complete_auth(&app_for_poll, provider, auth_payload).await;
+                    }
+                    break;
+                }
+            }
+        });
+    }
 
     Ok(())
 }
@@ -470,6 +471,60 @@ fn extract_cookie_token(
 }
 
 #[cfg(desktop)]
+fn extract_cookie_auth_for_provider(
+    window: &tauri::WebviewWindow,
+    url: &Url,
+    provider: ProviderId,
+    dev_jwt: Option<&str>,
+) -> Option<AuthPayload> {
+    match provider {
+        ProviderId::Ytmusic => {
+            if url.host_str() == Some("music.youtube.com") {
+                extract_ytmusic_headers(window)
+            } else {
+                None
+            }
+        }
+        ProviderId::Vk => {
+            let on_vk_host = url.host_str().is_some_and(|h| {
+                h == "vk.com"
+                    || h.ends_with(".vk.com")
+                    || h == "vk.ru"
+                    || h.ends_with(".vk.ru")
+            });
+            if on_vk_host && !url.path().contains("login") {
+                extract_vk_headers(window)
+            } else {
+                None
+            }
+        }
+        ProviderId::Soundcloud => {
+            if url.host_str().is_some_and(|h| h.ends_with("soundcloud.com")) {
+                extract_cookie_token(window, url, "oauth_token").map(|tok| AuthPayload::Token {
+                    access_token: tok,
+                    refresh_token: None,
+                })
+            } else {
+                None
+            }
+        }
+        ProviderId::Apple => {
+            if url.host_str().is_some_and(|h| h.ends_with("apple.com")) {
+                extract_cookie_token(window, url, "media-user-token").map(|tok| {
+                    AuthPayload::Token {
+                        access_token: tok,
+                        refresh_token: dev_jwt.map(str::to_owned),
+                    }
+                })
+            } else {
+                None
+            }
+        }
+        ProviderId::Yandex | ProviderId::Spotify => None,
+    }
+}
+
+#[cfg(desktop)]
 fn build_cookie_header(pairs: impl IntoIterator<Item = (String, String)>) -> Option<String> {
     let cookie_header = pairs
         .into_iter()
@@ -521,22 +576,34 @@ fn extract_ytmusic_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload>
 
 #[cfg(desktop)]
 fn extract_vk_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
-    let vk_url = Url::parse("https://vk.com").ok()?;
-    let cookies = window.cookies_for_url(vk_url).ok()?;
-    let has_remixsid = cookies
-        .iter()
-        .any(|c| c.name() == "remixsid" && !c.value().trim().is_empty());
-    if !has_remixsid {
-        return None;
+    for base in [
+        "https://vk.com",
+        "https://m.vk.com",
+        "https://vk.ru",
+        "https://m.vk.ru",
+    ] {
+        let Ok(vk_url) = Url::parse(base) else {
+            continue;
+        };
+        let Ok(cookies) = window.cookies_for_url(vk_url) else {
+            continue;
+        };
+        let has_session = cookies.iter().any(|c| {
+            (c.name() == "remixsid" || c.name() == "remixdsid") && !c.value().trim().is_empty()
+        });
+        if !has_session {
+            continue;
+        }
+        if let Some(cookie_header) = build_cookie_header(
+            cookies
+                .into_iter()
+                .map(|c| (c.name().to_owned(), c.value().to_owned())),
+        ) {
+            let headers = HashMap::from([("Cookie".to_owned(), cookie_header)]);
+            return Some(AuthPayload::SessionHeaders { headers });
+        }
     }
-
-    let cookie_header = build_cookie_header(
-        cookies
-            .into_iter()
-            .map(|c| (c.name().to_owned(), c.value().to_owned())),
-    )?;
-    let headers = HashMap::from([("Cookie".to_owned(), cookie_header)]);
-    Some(AuthPayload::SessionHeaders { headers })
+    None
 }
 
 #[cfg(desktop)]

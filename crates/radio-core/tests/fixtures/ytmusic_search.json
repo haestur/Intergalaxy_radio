@@ -1,12 +1,67 @@
 {
-  "tracks": [
-    {
-      "videoId": "ytm-vid-1",
-      "title": "Orbital Drift",
-      "artists": ["Solaris"],
-      "durationSeconds": 195,
-      "thumbnailUrl": "https://i.ytimg.com/vi/ytm-vid-1/hqdefault.jpg"
+  "contents": {
+    "tabbedSearchResultsRenderer": {
+      "tabs": [
+        {
+          "tabRenderer": {
+            "content": {
+              "sectionListRenderer": {
+                "contents": [
+                  {
+                    "musicShelfRenderer": {
+                      "contents": [
+                        {
+                          "musicResponsiveListItemRenderer": {
+                            "playlistItemData": { "videoId": "ytm-vid-1" },
+                            "thumbnail": {
+                              "musicThumbnailRenderer": {
+                                "thumbnail": {
+                                  "thumbnails": [
+                                    {
+                                      "url": "https://i.ytimg.com/vi/ytm-vid-1/hqdefault.jpg"
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            "flexColumns": [
+                              {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                  "text": {
+                                    "runs": [{ "text": "Orbital Drift" }]
+                                  }
+                                }
+                              },
+                              {
+                                "musicResponsiveListItemFlexColumnRenderer": {
+                                  "text": {
+                                    "runs": [
+                                      { "text": "Song" },
+                                      { "text": " • " },
+                                      {
+                                        "text": "Solaris",
+                                        "navigationEndpoint": {
+                                          "browseEndpoint": { "browseId": "UCsolaris1" }
+                                        }
+                                      },
+                                      { "text": " • " },
+                                      { "text": "3:15" }
+                                    ]
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
     }
-  ],
-  "artists": []
+  }
 }
