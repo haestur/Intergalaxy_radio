@@ -329,9 +329,11 @@ impl VkMusicProvider {
         let mut notes = Vec::new();
         for (endpoint_base, origin) in targets {
             let endpoint_url = if endpoint_base.ends_with("al_audio.php") {
-                reqwest::Url::parse(endpoint_base).map_err(|err| ProviderError::InvalidResponse {
-                    provider: ProviderId::Vk,
-                    details: format!("invalid al_audio url: {err}"),
+                reqwest::Url::parse(endpoint_base).map_err(|err| {
+                    ProviderError::InvalidResponse {
+                        provider: ProviderId::Vk,
+                        details: format!("invalid al_audio url: {err}"),
+                    }
                 })?
             } else {
                 join_url(ProviderId::Vk, endpoint_base, "al_audio.php")?
@@ -764,8 +766,16 @@ impl MusicProvider for VkMusicProvider {
 fn parse_vk_audio_tuple(arr: &[serde_json::Value], is_liked: bool) -> Option<ExternalTrack> {
     let id = arr.first().and_then(|v| v.as_i64())?;
     let owner_id = arr.get(1).and_then(|v| v.as_i64())?;
-    let title = arr.get(3).and_then(|v| v.as_str()).unwrap_or_default().trim();
-    let artist = arr.get(4).and_then(|v| v.as_str()).unwrap_or_default().trim();
+    let title = arr
+        .get(3)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+    let artist = arr
+        .get(4)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
     let duration_secs = arr.get(5).and_then(|v| v.as_u64()).unwrap_or(0);
     if title.is_empty() || id <= 0 {
         return None;
@@ -889,19 +899,21 @@ fn parse_embedded_json_audio_tracks(
     is_liked: bool,
 ) -> Vec<ExternalTrack> {
     let mut tracks = Vec::new();
-    for needle in ["\"list\":[[", "\"audios\":[[", "\"list\": [", "\"audios\": ["] {
+    for needle in [
+        "\"list\":[[",
+        "\"audios\":[[",
+        "\"list\": [",
+        "\"audios\": [",
+    ] {
         let mut rest = html;
         while tracks.len() < limit {
             let Some(pos) = rest.find(needle) else {
                 break;
             };
-            let after_key = &rest[pos + needle.len() - 1..];
-            let bracket_start = if after_key.starts_with("[[") || after_key.starts_with('[') {
-                after_key
-            } else {
-                rest = &rest[pos + needle.len()..];
-                continue;
+            let Some(rel_bracket) = rest[pos..].find('[') else {
+                break;
             };
+            let bracket_start = &rest[pos + rel_bracket..];
             if let Some(arr_slice) = extract_balanced_json_array(bracket_start) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(arr_slice) {
                     collect_vk_audio_values(&val, &mut tracks, limit, is_liked);
@@ -1111,17 +1123,23 @@ mod tests {
 
     #[test]
     fn parses_al_audio_json_and_embedded_list_arrays() {
-        let al_body = r#"<!--{"payload":[0,{"playlist":{"list":[[901,77,"","Starlight","Muse",240]]}}]}"#;
+        let al_body =
+            r#"<!--{"payload":[0,{"playlist":{"list":[[901,77,"","Starlight","Muse",240]]}}]}"#;
         let tracks = parse_al_audio_response(al_body, 10, false);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].external_id, "77_901");
         assert_eq!(tracks[0].title, "Starlight");
         assert_eq!(tracks[0].artist_names, "Muse");
 
-        let html = r#"<html><script>window.__STATE__={"list":[[902,88,"","Supermassive","Muse",209]]};</script></html>"#;
+        let html = concat!(
+            r#"<html><script>window.__STATE__={"list":["#,
+            r#"[902,88,"","Supermassive","Muse",209],"#,
+            r#"[903,88,"","Hysteria","Muse",227]]};</script></html>"#,
+        );
         let embedded = parse_embedded_json_audio_tracks(html, 10, false);
-        assert_eq!(embedded.len(), 1);
+        assert_eq!(embedded.len(), 2);
         assert_eq!(embedded[0].external_id, "88_902");
         assert_eq!(embedded[0].duration_ms, 209_000);
+        assert_eq!(embedded[1].external_id, "88_903");
     }
 }
