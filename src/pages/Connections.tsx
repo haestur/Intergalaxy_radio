@@ -5,6 +5,7 @@ import {
   accountsState,
   connectAccount,
   disconnectAccount,
+  runProviderDiagnostic,
   startBrowserSignIn,
 } from "../stores/accountsStore";
 
@@ -148,6 +149,7 @@ export const ConnectionsPage: Component = () => {
             const isExpired = () =>
               account()?.status === "expired" ||
               accountsState.expiredProviders.includes(entry.id);
+            const diagnostic = () => accountsState.diagnostics[entry.id];
 
             return (
               <article class="flex flex-col justify-between gap-4 rounded-xl border border-border-subtle bg-bg-surface p-4">
@@ -298,6 +300,26 @@ export const ConnectionsPage: Component = () => {
                   </form>
                 </Show>
 
+                <Show when={diagnostic()}>
+                  {(diag) => (
+                    <div
+                      class={`rounded-lg border px-3 py-2 text-xs ${
+                        diag().searchOk
+                          ? "border-accent-sky/40 bg-accent-sky/10 text-text-primary"
+                          : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      }`}
+                    >
+                      <div class="font-mono text-[11px] text-text-secondary">
+                        SecretStore:{" "}
+                        {diag().hasCredentials ? "найдены" : "нет"} | Токен:{" "}
+                        {diag().hasAccessToken ? "да" : "нет"} | Куки:{" "}
+                        {diag().hasSessionHeaders ? "да" : "нет"}
+                      </div>
+                      <div class="mt-1 break-words">{diag().message}</div>
+                    </div>
+                  )}
+                </Show>
+
                 <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
                   <span
                     class={`font-mono text-xs ${
@@ -334,6 +356,16 @@ export const ConnectionsPage: Component = () => {
                     </button>
 
                     <Show when={account()}>
+                      <button
+                        type="button"
+                        disabled={isBusy()}
+                        onClick={() => {
+                          void runProviderDiagnostic(entry.id);
+                        }}
+                        class="min-h-11 rounded-lg border border-border-subtle bg-bg-base px-2.5 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:opacity-50"
+                      >
+                        Проверить
+                      </button>
                       <button
                         type="button"
                         disabled={isBusy()}

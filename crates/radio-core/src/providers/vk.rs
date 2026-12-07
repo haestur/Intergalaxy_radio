@@ -127,7 +127,29 @@ impl VkMusicProvider {
         &self,
         headers: &HashMap<String, String>,
     ) -> Result<VkWebTokenData, ProviderError> {
-        let mut url = join_url(ProviderId::Vk, &self.login_base, "")?;
+        let mut bases = vec![self.login_base.as_str()];
+        if self.login_base == DEFAULT_LOGIN_BASE {
+            bases.push("https://login.vk.ru");
+        }
+
+        let mut last_err = ProviderError::AuthExpired {
+            provider: ProviderId::Vk,
+        };
+        for base in bases {
+            match self.mint_web_token_at(base, headers).await {
+                Ok(data) => return Ok(data),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn mint_web_token_at(
+        &self,
+        login_base: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<VkWebTokenData, ProviderError> {
+        let mut url = join_url(ProviderId::Vk, login_base, "")?;
         url.query_pairs_mut().append_pair("act", "web_token");
 
         let mut req = self
@@ -145,15 +167,34 @@ impl VkMusicProvider {
             .form(&[("version", "1"), ("app_id", VK_WEB_APP_ID)])
             .send()
             .await?;
-        let parsed: VkWebTokenResponse = decode_json(ProviderId::Vk, resp).await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = text.chars().take(160).collect();
+            return Err(ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: format!("web_token HTTP {}: {}", status.as_u16(), snippet),
+            });
+        }
+
+        let parsed: VkWebTokenResponse =
+            serde_json::from_str(&text).map_err(|err| ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: format!(
+                    "web_token non-JSON ({err}): {}",
+                    text.chars().take(120).collect::<String>()
+                ),
+            })?;
+
         if parsed.kind == "okay" {
             parsed.data.ok_or_else(|| ProviderError::InvalidResponse {
                 provider: ProviderId::Vk,
                 details: "missing data in web_token response".to_owned(),
             })
         } else {
-            Err(ProviderError::AuthExpired {
+            Err(ProviderError::InvalidResponse {
                 provider: ProviderId::Vk,
+                details: format!("web_token returned type=`{}`", parsed.kind),
             })
         }
     }
@@ -355,58 +396,94 @@ impl MusicProvider for VkMusicProvider {
     ) -> Result<Vec<ExternalTrack>, ProviderError> {
         let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
         let count = limit.clamp(1, 100).to_string();
+        let mut api_failure: Option<String> = None;
 
-        if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
-            let api_res: Result<VkAudioList, ProviderError> = self
-                .call_method(
-                    "audio.search",
-                    &token,
-                    is_web,
-                    &[("q", query), ("count", &count)],
-                )
-                .await;
+        match self.ensure_api_token(&mut creds).await {
+            Ok((token, is_web)) => {
+                let api_res: Result<VkAudioList, ProviderError> = self
+                    .call_method(
+                        "audio.search",
+                        &token,
+                        is_web,
+                        &[("q", query), ("count", &count)],
+                    )
+                    .await;
 
-            match api_res {
-                Ok(list) if !list.items.is_empty() => {
-                    return Ok(list.items.into_iter().map(Into::into).collect());
-                }
-                Ok(_) => {}
-                Err(ProviderError::AuthExpired { .. }) if !creds.headers.is_empty() => {
-                    if let Ok(web_tok) = self.mint_web_token(&creds.headers).await {
-                        creds.access_token = Some(web_tok.access_token.clone());
-                        let _ =
-                            save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds).await;
-                        if let Ok(list) = self
-                            .call_method::<VkAudioList>(
-                                "audio.search",
-                                &web_tok.access_token,
-                                true,
-                                &[("q", query), ("count", &count)],
-                            )
-                            .await
-                        {
-                            if !list.items.is_empty() {
-                                return Ok(list.items.into_iter().map(Into::into).collect());
+                match api_res {
+                    Ok(list) if !list.items.is_empty() => {
+                        return Ok(list.items.into_iter().map(Into::into).collect());
+                    }
+                    Ok(_) => {
+                        api_failure = Some("audio.search returned 0 items".to_owned());
+                    }
+                    Err(ProviderError::AuthExpired { .. }) if !creds.headers.is_empty() => {
+                        match self.mint_web_token(&creds.headers).await {
+                            Ok(web_tok) => {
+                                creds.access_token = Some(web_tok.access_token.clone());
+                                let _ = save_credentials(
+                                    self.secrets.as_ref(),
+                                    ProviderId::Vk,
+                                    &creds,
+                                )
+                                .await;
+                                match self
+                                    .call_method::<VkAudioList>(
+                                        "audio.search",
+                                        &web_tok.access_token,
+                                        true,
+                                        &[("q", query), ("count", &count)],
+                                    )
+                                    .await
+                                {
+                                    Ok(list) if !list.items.is_empty() => {
+                                        return Ok(list.items.into_iter().map(Into::into).collect());
+                                    }
+                                    Ok(_) => {
+                                        api_failure =
+                                            Some("refreshed audio.search: 0 items".to_owned());
+                                    }
+                                    Err(e) => api_failure = Some(e.to_string()),
+                                }
                             }
+                            Err(e) => api_failure = Some(e.to_string()),
                         }
                     }
-                }
-                Err(err) => {
-                    if creds.headers.is_empty() {
-                        return Err(err);
+                    Err(err) => {
+                        if creds.headers.is_empty() {
+                            return Err(err);
+                        }
+                        warn!(
+                            provider = "vk",
+                            error = %err,
+                            "vk audio.search failed, trying web HTML fallback"
+                        );
+                        api_failure = Some(err.to_string());
                     }
-                    warn!(
-                        provider = "vk",
-                        error = %err,
-                        "vk audio.search failed, trying web HTML fallback"
-                    );
                 }
+            }
+            Err(err) => {
+                if creds.headers.is_empty() {
+                    return Err(err);
+                }
+                api_failure = Some(err.to_string());
             }
         }
 
         if !creds.headers.is_empty() {
             let html = self.fetch_web_audio_html(&creds, Some(query)).await?;
-            return Ok(parse_data_audio_tracks(&html, limit as usize, false));
+            let tracks = parse_data_audio_tracks(&html, limit as usize, false);
+            if !tracks.is_empty() {
+                return Ok(tracks);
+            }
+            if let Some(reason) = api_failure {
+                return Err(ProviderError::InvalidResponse {
+                    provider: ProviderId::Vk,
+                    details: format!(
+                        "{reason}; m.vk.com/audio HTML ({} bytes) had 0 data-audio items",
+                        html.len()
+                    ),
+                });
+            }
         }
 
         Ok(Vec::new())
@@ -545,15 +622,31 @@ fn parse_data_audio_tracks(html: &str, limit: usize, is_liked: bool) -> Vec<Exte
     let mut rest = html;
 
     while tracks.len() < limit {
-        let Some(start) = rest.find("data-audio=\"") else {
-            break;
+        let (raw_attr, next_rest) = match (rest.find("data-audio=\""), rest.find("data-audio='")) {
+            (Some(dq), Some(sq)) if sq < dq => {
+                let after = &rest[sq + "data-audio='".len()..];
+                let Some(end) = after.find('\'') else {
+                    break;
+                };
+                (&after[..end], &after[end + 1..])
+            }
+            (Some(dq), _) => {
+                let after = &rest[dq + "data-audio=\"".len()..];
+                let Some(end) = after.find('"') else {
+                    break;
+                };
+                (&after[..end], &after[end + 1..])
+            }
+            (None, Some(sq)) => {
+                let after = &rest[sq + "data-audio='".len()..];
+                let Some(end) = after.find('\'') else {
+                    break;
+                };
+                (&after[..end], &after[end + 1..])
+            }
+            (None, None) => break,
         };
-        let after_attr = &rest[start + "data-audio=\"".len()..];
-        let Some(end) = after_attr.find('"') else {
-            break;
-        };
-        let raw_attr = &after_attr[..end];
-        rest = &after_attr[end + 1..];
+        rest = next_rest;
 
         let unescaped = decode_html_entities(raw_attr);
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&unescaped) else {

@@ -50,6 +50,7 @@ pub fn run() {
             commands::provider_connect,
             commands::provider_start_browser_auth,
             commands::provider_disconnect,
+            commands::provider_diagnose,
             commands::library_search,
             commands::library_get_liked_tracks,
             commands::library_get_artists,

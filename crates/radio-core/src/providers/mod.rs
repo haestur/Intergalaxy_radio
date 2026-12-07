@@ -17,12 +17,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::crypto::{clear_credentials, MasterCipher, SecretStore};
+use crate::crypto::{clear_credentials, load_credentials, MasterCipher, SecretStore};
 use crate::db::Database;
 use crate::error::{CoreError, ProviderError};
 use crate::models::{
     AccountDto, AccountProfile, AccountStatus, AuthPayload, ExternalArtist, ExternalTrack,
-    ProviderId, StreamPayload, UserLibrarySnapshot,
+    ProviderDiagnosticReport, ProviderId, StreamPayload, UserLibrarySnapshot,
 };
 
 use self::apple::AppleMusicProvider;
@@ -180,4 +180,64 @@ pub async fn disconnect_provider(
     clear_credentials(secrets, provider_id).await?;
     db.delete_account(provider_id).await?;
     Ok(())
+}
+
+/// Runs a safe, non-secret connection & live search check for a single provider.
+pub async fn diagnose_provider(
+    secrets: &dyn SecretStore,
+    registry: &ProviderRegistry,
+    provider_id: ProviderId,
+) -> Result<ProviderDiagnosticReport, CoreError> {
+    let creds = load_credentials(secrets, provider_id).await?;
+    let has_credentials = creds.is_some();
+    let has_access_token = creds
+        .as_ref()
+        .and_then(|c| c.access_token.as_deref())
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_session_headers = creds.as_ref().is_some_and(|c| !c.headers.is_empty());
+
+    if !has_credentials {
+        return Ok(ProviderDiagnosticReport {
+            provider: provider_id,
+            has_credentials: false,
+            has_access_token: false,
+            has_session_headers: false,
+            search_ok: false,
+            sample_tracks_count: 0,
+            message: "Учётные данные в SecretStore не найдены".to_owned(),
+        });
+    }
+
+    let Some(adapter) = registry.get(provider_id) else {
+        return Ok(ProviderDiagnosticReport {
+            provider: provider_id,
+            has_credentials,
+            has_access_token,
+            has_session_headers,
+            search_ok: false,
+            sample_tracks_count: 0,
+            message: "Адаптер провайдера не зарегистрирован".to_owned(),
+        });
+    };
+
+    match adapter.search_tracks("test", 3).await {
+        Ok(tracks) => Ok(ProviderDiagnosticReport {
+            provider: provider_id,
+            has_credentials,
+            has_access_token,
+            has_session_headers,
+            search_ok: true,
+            sample_tracks_count: tracks.len(),
+            message: format!("ОК: тестовый поиск вернул {} трек(ов)", tracks.len()),
+        }),
+        Err(err) => Ok(ProviderDiagnosticReport {
+            provider: provider_id,
+            has_credentials,
+            has_access_token,
+            has_session_headers,
+            search_ok: false,
+            sample_tracks_count: 0,
+            message: err.to_string(),
+        }),
+    }
 }

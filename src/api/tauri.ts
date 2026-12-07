@@ -9,6 +9,7 @@ import type {
   LibraryIndexedEvent,
   PlayerStateDto,
   PlaylistDto,
+  ProviderDiagnosticReport,
   ProviderId,
   SearchResultDto,
   SessionExpiredEvent,
@@ -49,9 +50,31 @@ export const tauriApi = {
     });
   },
 
+  async diagnoseProvider(
+    provider: ProviderId,
+  ): Promise<ProviderDiagnosticReport> {
+    if (!hasTauriRuntime()) {
+      return {
+        provider,
+        hasCredentials: false,
+        hasAccessToken: false,
+        hasSessionHeaders: false,
+        searchOk: false,
+        sampleTracksCount: 0,
+        message: "Tauri runtime не обнаружен",
+      };
+    }
+    return invoke<ProviderDiagnosticReport>("provider_diagnose", { provider });
+  },
+
   async searchLibrary(query: string, includeOnline: boolean): Promise<SearchResultDto> {
     if (!hasTauriRuntime()) {
-      return { localTracks: [], onlineTracks: [], artists: [] };
+      return {
+        localTracks: [],
+        onlineTracks: [],
+        artists: [],
+        providerDiagnostics: [],
+      };
     }
     return invoke<SearchResultDto>("library_search", { query, includeOnline });
   },

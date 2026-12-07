@@ -1,12 +1,17 @@
 //! Aggregated search across local SQLite FTS5 and active online providers.
 
+use std::collections::HashMap;
+
 use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::db::Database;
 use crate::error::CoreError;
 use crate::matcher::{deduplicate_artists, deduplicate_tracks};
-use crate::models::{AccountStatus, ExternalArtist, ExternalTrack, SearchResultDto};
+use crate::models::{
+    AccountStatus, ExternalArtist, ExternalTrack, ProviderId, ProviderSearchDiagnostic,
+    SearchResultDto,
+};
 use crate::providers::ProviderRegistry;
 
 const ONLINE_TRACK_LIMIT: u32 = 20;
@@ -28,6 +33,7 @@ pub async fn aggregated_search(
             local_tracks: Vec::new(),
             online_tracks: Vec::new(),
             artists: Vec::new(),
+            provider_diagnostics: Vec::new(),
         });
     }
 
@@ -37,6 +43,7 @@ pub async fn aggregated_search(
             local_tracks,
             online_tracks: Vec::new(),
             artists: Vec::new(),
+            provider_diagnostics: Vec::new(),
         });
     }
 
@@ -52,8 +59,26 @@ pub async fn aggregated_search(
             local_tracks,
             online_tracks: Vec::new(),
             artists: Vec::new(),
+            provider_diagnostics: Vec::new(),
         });
     }
+
+    let mut diag_map: HashMap<ProviderId, ProviderSearchDiagnostic> = active_providers
+        .iter()
+        .map(|p| {
+            let pid = p.id();
+            (
+                pid,
+                ProviderSearchDiagnostic {
+                    provider: pid,
+                    ok: true,
+                    tracks_count: 0,
+                    artists_count: 0,
+                    error: None,
+                },
+            )
+        })
+        .collect();
 
     let mut track_jobs = JoinSet::new();
     let mut artist_jobs = JoinSet::new();
@@ -64,31 +89,32 @@ pub async fn aggregated_search(
         let q_tracks = q.clone();
         track_jobs.spawn(async move {
             let pid = p_tracks.id();
-            (
-                pid,
-                p_tracks.search_tracks(&q_tracks, ONLINE_TRACK_LIMIT).await,
-            )
+            (pid, p_tracks.search_tracks(&q_tracks, ONLINE_TRACK_LIMIT).await)
         });
 
         let p_artists = provider;
         let q_artists = q.clone();
         artist_jobs.spawn(async move {
             let pid = p_artists.id();
-            (
-                pid,
-                p_artists
-                    .search_artists(&q_artists, ONLINE_ARTIST_LIMIT)
-                    .await,
-            )
+            (pid, p_artists.search_artists(&q_artists, ONLINE_ARTIST_LIMIT).await)
         });
     }
 
     let mut raw_tracks: Vec<ExternalTrack> = Vec::new();
     while let Some(joined) = track_jobs.join_next().await {
         match joined {
-            Ok((_, Ok(items))) => raw_tracks.extend(items),
+            Ok((pid, Ok(items))) => {
+                if let Some(d) = diag_map.get_mut(&pid) {
+                    d.tracks_count = items.len();
+                }
+                raw_tracks.extend(items);
+            }
             Ok((pid, Err(err))) => {
                 warn!(provider = %pid, error = %err, "online track search failed");
+                if let Some(d) = diag_map.get_mut(&pid) {
+                    d.ok = false;
+                    d.error = Some(err.to_string());
+                }
             }
             Err(err) => warn!(error = %err, "online track search task panicked"),
         }
@@ -97,18 +123,32 @@ pub async fn aggregated_search(
     let mut raw_artists: Vec<ExternalArtist> = Vec::new();
     while let Some(joined) = artist_jobs.join_next().await {
         match joined {
-            Ok((_, Ok(items))) => raw_artists.extend(items),
+            Ok((pid, Ok(items))) => {
+                if let Some(d) = diag_map.get_mut(&pid) {
+                    d.artists_count = items.len();
+                }
+                raw_artists.extend(items);
+            }
             Ok((pid, Err(err))) => {
                 warn!(provider = %pid, error = %err, "online artist search failed");
+                if let Some(d) = diag_map.get_mut(&pid) {
+                    if d.error.is_none() {
+                        d.error = Some(err.to_string());
+                    }
+                }
             }
             Err(err) => warn!(error = %err, "online artist search task panicked"),
         }
     }
 
+    let mut provider_diagnostics: Vec<ProviderSearchDiagnostic> = diag_map.into_values().collect();
+    provider_diagnostics.sort_by_key(|d| d.provider.as_str());
+
     Ok(SearchResultDto {
         local_tracks,
         online_tracks: deduplicate_tracks(raw_tracks),
         artists: deduplicate_artists(raw_artists),
+        provider_diagnostics,
     })
 }
 
@@ -120,9 +160,7 @@ mod tests {
 
     use super::*;
     use crate::error::ProviderError;
-    use crate::models::{
-        AccountProfile, AuthPayload, ProviderId, StreamPayload, UserLibrarySnapshot,
-    };
+    use crate::models::{AccountProfile, AuthPayload, ProviderId, StreamPayload, UserLibrarySnapshot};
     use crate::providers::MusicProvider;
 
     struct StubProvider {
@@ -246,5 +284,6 @@ mod tests {
         assert!(res.online_tracks[0].is_liked);
         assert_eq!(res.artists.len(), 1);
         assert_eq!(res.artists[0].sources.len(), 2);
+        assert_eq!(res.provider_diagnostics.len(), 2);
     }
 }

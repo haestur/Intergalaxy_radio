@@ -1,4 +1,5 @@
 import { createSignal, For, Show, type Component } from "solid-js";
+import { PROVIDER_META } from "../api/types";
 import { ProviderBadge } from "../components/ProviderBadge";
 import { TrackTable } from "../components/TrackTable";
 import { libraryState, runSearch } from "../stores/libraryStore";
@@ -54,6 +55,39 @@ export const SearchPage: Component = () => {
           Искать также онлайн по активным сервисам (с объединением дубликатов)
         </label>
       </form>
+
+      <Show when={(libraryState.searchResult.providerDiagnostics ?? []).length > 0}>
+        <div class="flex flex-col gap-1.5 rounded-xl border border-border-subtle bg-bg-surface p-3">
+          <div class="text-[11px] font-medium uppercase tracking-wider text-text-secondary">
+            Статус ответа сервисов
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <For each={libraryState.searchResult.providerDiagnostics ?? []}>
+              {(diag) => (
+                <div
+                  class={`flex items-center gap-2 rounded-lg border px-2.5 py-1 text-xs ${
+                    diag.ok
+                      ? "border-border-subtle bg-bg-base text-text-secondary"
+                      : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                  }`}
+                >
+                  <span class="font-mono font-semibold text-text-primary">
+                    {PROVIDER_META[diag.provider].code}
+                  </span>
+                  <Show
+                    when={diag.ok}
+                    fallback={<span>{diag.error ?? "ошибка поиска"}</span>}
+                  >
+                    <span>
+                      {diag.tracksCount} тр. / {diag.artistsCount} арт.
+                    </span>
+                  </Show>
+                </div>
+              )}
+            </For>
+          </div>
+        </div>
+      </Show>
 
       <Show when={libraryState.searchResult.artists.length > 0}>
         <div class="flex flex-col gap-2">

@@ -94,10 +94,29 @@ export interface PlaylistItemDto {
   track: CanonicalTrack;
 }
 
+export interface ProviderSearchDiagnostic {
+  provider: ProviderId;
+  ok: boolean;
+  tracksCount: number;
+  artistsCount: number;
+  error: string | null;
+}
+
+export interface ProviderDiagnosticReport {
+  provider: ProviderId;
+  hasCredentials: boolean;
+  hasAccessToken: boolean;
+  hasSessionHeaders: boolean;
+  searchOk: boolean;
+  sampleTracksCount: number;
+  message: string;
+}
+
 export interface SearchResultDto {
   localTracks: CanonicalTrack[];
   onlineTracks: CanonicalTrack[];
   artists: CanonicalArtist[];
+  providerDiagnostics?: ProviderSearchDiagnostic[];
 }
 
 export interface PlayerStateDto {

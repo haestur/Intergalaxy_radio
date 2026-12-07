@@ -49,6 +49,15 @@ describe("SearchPage", () => {
           ],
         },
       ],
+      providerDiagnostics: [
+        {
+          provider: "yandex",
+          ok: true,
+          tracksCount: 1,
+          artistsCount: 1,
+          error: null,
+        },
+      ],
     });
 
     render(() => <SearchPage />);

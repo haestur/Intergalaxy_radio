@@ -389,6 +389,42 @@ pub struct TrackCandidateDto {
     pub stream_quality: Option<String>,
 }
 
+/// Diagnostic status of a single provider during aggregated search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderSearchDiagnostic {
+    /// Queried provider.
+    pub provider: ProviderId,
+    /// Whether the provider search succeeded without error.
+    pub ok: bool,
+    /// Number of raw tracks returned by this provider.
+    pub tracks_count: usize,
+    /// Number of raw artists returned by this provider.
+    pub artists_count: usize,
+    /// Sanitized error message if the search failed.
+    pub error: Option<String>,
+}
+
+/// Safe non-secret diagnostic report for a single provider connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDiagnosticReport {
+    /// Checked provider.
+    pub provider: ProviderId,
+    /// Whether encrypted credentials exist in `SecretStore`.
+    pub has_credentials: bool,
+    /// Whether an OAuth/API access token is stored.
+    pub has_access_token: bool,
+    /// Whether browser session headers/cookies are stored.
+    pub has_session_headers: bool,
+    /// Whether a live test search succeeded.
+    pub search_ok: bool,
+    /// Number of tracks returned by the test search (`"test"`).
+    pub sample_tracks_count: usize,
+    /// Diagnostic summary or exact sanitized error message.
+    pub message: String,
+}
+
 /// Aggregated search results combining local FTS5 hits and online matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -399,6 +435,9 @@ pub struct SearchResultDto {
     pub online_tracks: Vec<CanonicalTrack>,
     /// Artists matched locally or online.
     pub artists: Vec<CanonicalArtist>,
+    /// Per-provider diagnostic summary for online search.
+    #[serde(default)]
+    pub provider_diagnostics: Vec<ProviderSearchDiagnostic>,
 }
 
 /// Playback transport status.

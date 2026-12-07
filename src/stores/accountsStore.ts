@@ -4,6 +4,7 @@ import type {
   AccountDto,
   AuthPayload,
   BrowserAuthResult,
+  ProviderDiagnosticReport,
   ProviderId,
 } from "../api/types";
 
@@ -13,6 +14,7 @@ export interface AccountsState {
   connectingProvider: ProviderId | null;
   error: string | null;
   expiredProviders: ProviderId[];
+  diagnostics: Partial<Record<ProviderId, ProviderDiagnosticReport>>;
 }
 
 const [accountsState, setAccountsState] = createStore<AccountsState>({
@@ -21,6 +23,7 @@ const [accountsState, setAccountsState] = createStore<AccountsState>({
   connectingProvider: null,
   error: null,
   expiredProviders: [],
+  diagnostics: {},
 });
 
 export async function loadAccounts(): Promise<void> {
@@ -122,6 +125,23 @@ export function markSessionExpired(provider: ProviderId): void {
   setAccountsState("expiredProviders", (prev) =>
     prev.includes(provider) ? prev : [...prev, provider],
   );
+}
+
+export async function runProviderDiagnostic(
+  provider: ProviderId,
+): Promise<ProviderDiagnosticReport | null> {
+  setAccountsState("connectingProvider", provider);
+  setAccountsState("error", null);
+  try {
+    const report = await tauriApi.diagnoseProvider(provider);
+    setAccountsState("diagnostics", provider, report);
+    return report;
+  } catch (err) {
+    setAccountsState("error", extractErrorMessage(err));
+    return null;
+  } finally {
+    setAccountsState("connectingProvider", null);
+  }
 }
 
 function extractErrorMessage(err: unknown): string {

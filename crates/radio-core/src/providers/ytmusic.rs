@@ -512,6 +512,10 @@ fn parse_responsive_artist(item: &Value) -> Option<ExternalArtist> {
         .and_then(|v| v.as_str())?
         .to_owned();
 
+    if !browse_id.starts_with("UC") {
+        return None;
+    }
+
     let name = extract_flex_column_text(item, 0)?;
     Some(ExternalArtist {
         provider: ProviderId::Ytmusic,

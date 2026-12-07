@@ -5,11 +5,12 @@ use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
 use radio_core::models::{
     AccountDto, AuthPayload, CanonicalArtist, CanonicalTrack, PlayerStateDto, PlaylistDto,
-    ProviderId, SearchResultDto,
+    ProviderDiagnosticReport, ProviderId, SearchResultDto,
 };
 use radio_core::player::PlayerController;
 use radio_core::providers::{
-    connect_provider, disconnect_provider, list_accounts_decrypted, ProviderRegistry,
+    connect_provider, diagnose_provider, disconnect_provider, list_accounts_decrypted,
+    ProviderRegistry,
 };
 use radio_core::search::aggregated_search;
 use tokio::sync::Mutex;
@@ -68,6 +69,16 @@ pub async fn provider_disconnect(
     provider: ProviderId,
 ) -> Result<(), AppError> {
     disconnect_provider(&state.db, state.secrets.as_ref(), provider)
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn provider_diagnose(
+    state: tauri::State<'_, AppState>,
+    provider: ProviderId,
+) -> Result<ProviderDiagnosticReport, AppError> {
+    diagnose_provider(state.secrets.as_ref(), &state.providers, provider)
         .await
         .map_err(AppError::from)
 }

@@ -24,6 +24,7 @@ const [libraryState, setLibraryState] = createStore<LibraryState>({
     localTracks: [],
     onlineTracks: [],
     artists: [],
+    providerDiagnostics: [],
   },
   isLoading: false,
   error: null,
