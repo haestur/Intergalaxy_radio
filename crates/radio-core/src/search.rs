@@ -140,9 +140,7 @@ pub async fn aggregated_search(
             Ok((pid, Err(err))) => {
                 warn!(provider = %pid, error = %err, "online artist search failed");
                 if let Some(d) = diag_map.get_mut(&pid) {
-                    if d.error.is_none() {
-                        d.error = Some(err.to_string());
-                    }
+                    d.error.get_or_insert_with(|| err.to_string());
                 }
             }
             Err(err) => warn!(error = %err, "online artist search task panicked"),

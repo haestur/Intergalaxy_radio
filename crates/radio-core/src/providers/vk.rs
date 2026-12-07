@@ -396,9 +396,7 @@ impl MusicProvider for VkMusicProvider {
     ) -> Result<Vec<ExternalTrack>, ProviderError> {
         let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
         let count = limit.clamp(1, 100).to_string();
-        let mut api_failure: Option<String> = None;
-
-        match self.ensure_api_token(&mut creds).await {
+        let api_failure = match self.ensure_api_token(&mut creds).await {
             Ok((token, is_web)) => {
                 let api_res: Result<VkAudioList, ProviderError> = self
                     .call_method(
@@ -413,9 +411,7 @@ impl MusicProvider for VkMusicProvider {
                     Ok(list) if !list.items.is_empty() => {
                         return Ok(list.items.into_iter().map(Into::into).collect());
                     }
-                    Ok(_) => {
-                        api_failure = Some("audio.search returned 0 items".to_owned());
-                    }
+                    Ok(_) => "audio.search returned 0 items".to_owned(),
                     Err(ProviderError::AuthExpired { .. }) if !creds.headers.is_empty() => {
                         match self.mint_web_token(&creds.headers).await {
                             Ok(web_tok) => {
@@ -439,14 +435,11 @@ impl MusicProvider for VkMusicProvider {
                                             .map(Into::into)
                                             .collect());
                                     }
-                                    Ok(_) => {
-                                        api_failure =
-                                            Some("refreshed audio.search: 0 items".to_owned());
-                                    }
-                                    Err(e) => api_failure = Some(e.to_string()),
+                                    Ok(_) => "refreshed audio.search: 0 items".to_owned(),
+                                    Err(e) => e.to_string(),
                                 }
                             }
-                            Err(e) => api_failure = Some(e.to_string()),
+                            Err(e) => e.to_string(),
                         }
                     }
                     Err(err) => {
@@ -458,7 +451,7 @@ impl MusicProvider for VkMusicProvider {
                             error = %err,
                             "vk audio.search failed, trying web HTML fallback"
                         );
-                        api_failure = Some(err.to_string());
+                        err.to_string()
                     }
                 }
             }
@@ -466,9 +459,9 @@ impl MusicProvider for VkMusicProvider {
                 if creds.headers.is_empty() {
                     return Err(err);
                 }
-                api_failure = Some(err.to_string());
+                err.to_string()
             }
-        }
+        };
 
         if !creds.headers.is_empty() {
             let html = self.fetch_web_audio_html(&creds, Some(query)).await?;
@@ -476,15 +469,13 @@ impl MusicProvider for VkMusicProvider {
             if !tracks.is_empty() {
                 return Ok(tracks);
             }
-            if let Some(reason) = api_failure {
-                return Err(ProviderError::InvalidResponse {
-                    provider: ProviderId::Vk,
-                    details: format!(
-                        "{reason}; m.vk.com/audio HTML ({} bytes) had 0 data-audio items",
-                        html.len()
-                    ),
-                });
-            }
+            return Err(ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: format!(
+                    "{api_failure}; m.vk.com/audio HTML ({} bytes) had 0 data-audio items",
+                    html.len()
+                ),
+            });
         }
 
         Ok(Vec::new())
