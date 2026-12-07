@@ -207,7 +207,8 @@ impl SecretStore for EncryptedVaultStore {
         key: &str,
         value: &str,
     ) -> Result<(), StorageError> {
-        self.set_slot(Self::slot_key(provider, key), value.to_owned()).await
+        self.set_slot(Self::slot_key(provider, key), value.to_owned())
+            .await
     }
 
     async fn delete_secret(&self, provider: ProviderId, key: &str) -> Result<(), StorageError> {
@@ -219,7 +220,8 @@ impl SecretStore for EncryptedVaultStore {
     }
 
     async fn set_app_secret(&self, key: &str, value: &str) -> Result<(), StorageError> {
-        self.set_slot(Self::app_slot_key(key), value.to_owned()).await
+        self.set_slot(Self::app_slot_key(key), value.to_owned())
+            .await
     }
 }
 
@@ -360,7 +362,11 @@ mod tests {
         let store = EncryptedVaultStore::new(&dir);
 
         store
-            .set_secret(ProviderId::Yandex, "credentials", "super-secret-oauth-token")
+            .set_secret(
+                ProviderId::Yandex,
+                "credentials",
+                "super-secret-oauth-token",
+            )
             .await
             .expect("write secret");
 
