@@ -15,6 +15,8 @@ use crate::error::AppError;
 /// Shared application state managed by Tauri.
 pub struct AppState {
     pub db: Database,
+    // Consumed by Stage 2 provider authentication commands.
+    #[allow(dead_code)]
     pub secrets: Arc<dyn SecretStore>,
     pub player: Mutex<PlayerController>,
 }
