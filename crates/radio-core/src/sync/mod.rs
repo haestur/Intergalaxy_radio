@@ -58,11 +58,7 @@ pub async fn sync_provider_library(
     };
 
     let (tracks_indexed, artists_indexed) = db
-        .upsert_external_library_snapshot(
-            &snapshot.liked_tracks,
-            &snapshot.liked_artists,
-            now_unix,
-        )
+        .upsert_external_library_snapshot(&snapshot.liked_tracks, &snapshot.liked_artists, now_unix)
         .await?;
     db.update_account_sync_time(provider, now_unix).await?;
 
@@ -209,9 +205,15 @@ mod tests {
     #[tokio::test]
     async fn sync_library_indexes_snapshot_and_updates_sync_time() {
         let db = Database::connect_in_memory().await.expect("db init");
-        db.upsert_account("acc-ym", ProviderId::Yandex, None, AccountStatus::Active, None)
-            .await
-            .expect("account");
+        db.upsert_account(
+            "acc-ym",
+            ProviderId::Yandex,
+            None,
+            AccountStatus::Active,
+            None,
+        )
+        .await
+        .expect("account");
 
         let like_called = Arc::new(AtomicBool::new(false));
         let mut registry = ProviderRegistry::new();
@@ -257,7 +259,10 @@ mod tests {
         let err = sync_provider_library(&db, &registry, ProviderId::Vk, 1_700_000_600)
             .await
             .expect_err("auth error expected");
-        assert!(matches!(err, CoreError::Provider(ProviderError::AuthExpired { .. })));
+        assert!(matches!(
+            err,
+            CoreError::Provider(ProviderError::AuthExpired { .. })
+        ));
 
         let accounts = db.list_accounts().await.expect("accounts");
         assert_eq!(accounts[0].status, AccountStatus::Expired);

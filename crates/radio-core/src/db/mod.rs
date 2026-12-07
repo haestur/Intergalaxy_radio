@@ -421,11 +421,10 @@ impl Database {
         &self,
         playlist_id: &str,
     ) -> Result<Vec<PlaylistItemDto>, StorageError> {
-        let exists: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM playlists WHERE id = ?")
-                .bind(playlist_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM playlists WHERE id = ?")
+            .bind(playlist_id)
+            .fetch_optional(&self.pool)
+            .await?;
         if exists.is_none() {
             return Err(StorageError::NotFound {
                 entity: "playlist",
@@ -478,13 +477,14 @@ impl Database {
                         row.preferred_provider
                     ))
                 })?;
-            let track = hydrated
-                .get(&row.track_id)
-                .cloned()
-                .ok_or_else(|| StorageError::NotFound {
-                    entity: "track",
-                    id: row.track_id,
-                })?;
+            let track =
+                hydrated
+                    .get(&row.track_id)
+                    .cloned()
+                    .ok_or_else(|| StorageError::NotFound {
+                        entity: "track",
+                        id: row.track_id,
+                    })?;
             items.push(PlaylistItemDto {
                 id: row.id,
                 playlist_id: row.playlist_id,
@@ -668,9 +668,8 @@ impl Database {
         raw_json: &str,
         now_unix: i64,
     ) -> Result<PlaylistDto, StorageError> {
-        let parsed: ExportedPlaylist = serde_json::from_str(raw_json).map_err(|err| {
-            StorageError::InvalidData(format!("invalid playlist JSON: {err}"))
-        })?;
+        let parsed: ExportedPlaylist = serde_json::from_str(raw_json)
+            .map_err(|err| StorageError::InvalidData(format!("invalid playlist JSON: {err}")))?;
         let clean_title = parsed.title.trim();
         if clean_title.is_empty() {
             return Err(StorageError::InvalidData(
@@ -786,13 +785,8 @@ impl Database {
             if ext.name.trim().is_empty() {
                 continue;
             }
-            upsert_external_artist_tx(
-                &mut tx,
-                ext,
-                &mut existing_artists,
-                &mut source_to_artist,
-            )
-            .await?;
+            upsert_external_artist_tx(&mut tx, ext, &mut existing_artists, &mut source_to_artist)
+                .await?;
             artists_indexed += 1;
         }
 
@@ -1221,10 +1215,9 @@ async fn upsert_external_track_tx(
 async fn load_existing_artists_tx(
     tx: &mut Transaction<'_, Sqlite>,
 ) -> Result<Vec<(String, ExternalArtist)>, StorageError> {
-    let rows: Vec<ArtistRow> =
-        sqlx::query_as("SELECT id, name, avatar_url, is_liked FROM artists")
-            .fetch_all(&mut **tx)
-            .await?;
+    let rows: Vec<ArtistRow> = sqlx::query_as("SELECT id, name, avatar_url, is_liked FROM artists")
+        .fetch_all(&mut **tx)
+        .await?;
     Ok(rows
         .into_iter()
         .map(|row| {
