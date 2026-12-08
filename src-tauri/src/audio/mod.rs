@@ -774,7 +774,7 @@ fn parse_hex_iv(hex: &str) -> Option<[u8; 16]> {
     }
     let padded = format!("{clean:0>32}");
     let mut out = [0u8; 16];
-    for (idx, chunk) in padded.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in padded.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair = std::str::from_utf8(chunk).ok()?;
         out[idx] = u8::from_str_radix(pair, 16).ok()?;
     }
@@ -806,7 +806,7 @@ fn demux_mpeg_ts_audio(ts_data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ts_data.len());
     let mut audio_pid: Option<u16> = None;
 
-    for pkt in ts_data.chunks_exact(188) {
+    for pkt in ts_data.as_chunks::<188>().0 {
         if pkt[0] != 0x47 {
             continue;
         }
@@ -1226,6 +1226,7 @@ mod tests {
                 headers: HashMap::new(),
             })),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
+            stream_seq: AtomicU64::new(0),
         };
         let manifest = concat!(
             "#EXTM3U\n",
