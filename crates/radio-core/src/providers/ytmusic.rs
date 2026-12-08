@@ -460,7 +460,7 @@ impl MusicProvider for YtMusicProvider {
                 continue;
             };
 
-            let all_formats: Vec<YtmAdaptiveFormat> = streaming
+            let selected = streaming
                 .adaptive_formats
                 .into_iter()
                 .chain(streaming.formats)
@@ -468,16 +468,7 @@ impl MusicProvider for YtMusicProvider {
                     f.url.as_deref().is_some_and(|u| !u.trim().is_empty())
                         && (f.itag == 140 || f.itag == 251 || f.mime_type.starts_with("audio/"))
                 })
-                .collect();
-
-            let selected = all_formats.into_iter().max_by_key(|f| {
-                let compat_bonus: u32 = if f.itag == 140 || f.mime_type.contains("mp4") {
-                    1_000_000
-                } else {
-                    0
-                };
-                compat_bonus.saturating_add(f.bitrate.unwrap_or(0))
-            });
+                .max_by_key(|f| f.bitrate.unwrap_or(0));
 
             if let Some(fmt) = selected {
                 if let Some(stream_url) = fmt.url {
