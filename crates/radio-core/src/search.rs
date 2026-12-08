@@ -265,7 +265,7 @@ fn filter_and_rank_tracks(tracks: Vec<CanonicalTrack>, query: &str) -> Vec<Canon
         }
     }
 
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
     scored.into_iter().map(|(_, _, track)| track).collect()
 }
 
@@ -306,7 +306,7 @@ fn filter_and_rank_artists(artists: Vec<CanonicalArtist>, query: &str) -> Vec<Ca
     if scored.iter().any(|(strict, _, _)| *strict) {
         scored.retain(|(strict, _, _)| *strict);
     }
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
     scored.into_iter().map(|(_, _, artist)| artist).collect()
 }
 

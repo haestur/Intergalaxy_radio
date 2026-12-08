@@ -1305,56 +1305,6 @@ impl From<VkArtistItem> for ExternalArtist {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_m_vk_data_audio_html_attributes() {
-        let html = r#"
-        <div class="audio_item" data-audio="[456239017,12345,&quot;&quot;,&quot;Трасса Е-95&quot;,&quot;Алиса&quot;,215]"></div>
-        "#;
-        let tracks = parse_data_audio_tracks(html, 10, false);
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].external_id, "12345_456239017");
-        assert_eq!(tracks[0].title, "Трасса Е-95");
-        assert_eq!(tracks[0].artist_names, "Алиса");
-        assert_eq!(tracks[0].duration_ms, 215_000);
-    }
-
-    #[test]
-    fn parses_al_audio_json_and_embedded_list_arrays() {
-        let al_body =
-            r#"<!--{"payload":[0,{"playlist":{"list":[[901,77,"","Starlight","Muse",240]]}}]}"#;
-        let tracks = parse_al_audio_response(al_body, 10, false);
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].external_id, "77_901");
-        assert_eq!(tracks[0].title, "Starlight");
-        assert_eq!(tracks[0].artist_names, "Muse");
-
-        let html = concat!(
-            r#"<html><script>window.__STATE__={"list":["#,
-            r#"[902,88,"","Supermassive","Muse",209],"#,
-            r#"[903,88,"","Hysteria","Muse",227]]};</script></html>"#,
-        );
-        let embedded = parse_embedded_json_audio_tracks(html, 10, false);
-        assert_eq!(embedded.len(), 2);
-        assert_eq!(embedded[0].external_id, "88_902");
-        assert_eq!(embedded[0].duration_ms, 209_000);
-        assert_eq!(embedded[1].external_id, "88_903");
-    }
-
-    #[test]
-    fn extracts_stream_url_from_vk_reload_audio_payload() {
-        let body = concat!(
-            r#"<!--{"payload":[0,[[[456,123,"#,
-            r#""https://cdn.example.vk/track.mp3","Title","Artist",210]]]]}"#
-        );
-        let url = extract_vk_reload_audio_url(body, "123_456").expect("reload url");
-        assert_eq!(url, "https://cdn.example.vk/track.mp3");
-    }
-}
-
 fn extract_vk_reload_audio_url(body: &str, target_external_id: &str) -> Option<String> {
     let trimmed = body.trim();
     let json_candidate = trimmed.strip_prefix("<!--").unwrap_or(trimmed).trim();
@@ -1426,4 +1376,54 @@ fn decode_vk_unmasked_url(raw_url: &str) -> Result<String, ProviderError> {
             reason: "VK returned protected stream requiring API token".to_owned(),
         })?;
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_m_vk_data_audio_html_attributes() {
+        let html = r#"
+        <div class="audio_item" data-audio="[456239017,12345,&quot;&quot;,&quot;Трасса Е-95&quot;,&quot;Алиса&quot;,215]"></div>
+        "#;
+        let tracks = parse_data_audio_tracks(html, 10, false);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].external_id, "12345_456239017");
+        assert_eq!(tracks[0].title, "Трасса Е-95");
+        assert_eq!(tracks[0].artist_names, "Алиса");
+        assert_eq!(tracks[0].duration_ms, 215_000);
+    }
+
+    #[test]
+    fn parses_al_audio_json_and_embedded_list_arrays() {
+        let al_body =
+            r#"<!--{"payload":[0,{"playlist":{"list":[[901,77,"","Starlight","Muse",240]]}}]}"#;
+        let tracks = parse_al_audio_response(al_body, 10, false);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].external_id, "77_901");
+        assert_eq!(tracks[0].title, "Starlight");
+        assert_eq!(tracks[0].artist_names, "Muse");
+
+        let html = concat!(
+            r#"<html><script>window.__STATE__={"list":["#,
+            r#"[902,88,"","Supermassive","Muse",209],"#,
+            r#"[903,88,"","Hysteria","Muse",227]]};</script></html>"#,
+        );
+        let embedded = parse_embedded_json_audio_tracks(html, 10, false);
+        assert_eq!(embedded.len(), 2);
+        assert_eq!(embedded[0].external_id, "88_902");
+        assert_eq!(embedded[0].duration_ms, 209_000);
+        assert_eq!(embedded[1].external_id, "88_903");
+    }
+
+    #[test]
+    fn extracts_stream_url_from_vk_reload_audio_payload() {
+        let body = concat!(
+            r#"<!--{"payload":[0,[[[456,123,"#,
+            r#""https://cdn.example.vk/track.mp3","Title","Artist",210]]]]}"#
+        );
+        let url = extract_vk_reload_audio_url(body, "123_456").expect("reload url");
+        assert_eq!(url, "https://cdn.example.vk/track.mp3");
+    }
 }
