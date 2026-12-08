@@ -61,6 +61,31 @@ fn now_unix_secs() -> i64 {
 }
 
 #[tauri::command]
+pub async fn provider_get_preferred(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<ProviderId>, AppError> {
+    state
+        .db
+        .get_preferred_provider()
+        .await
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub async fn provider_set_preferred(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    provider: Option<ProviderId>,
+) -> Result<Option<ProviderId>, AppError> {
+    state.db.set_preferred_provider(provider).await?;
+    let mut guard = state.player.lock().await;
+    guard.set_global_preferred_provider(provider);
+    let dto = guard.state();
+    emit_player_state(&app, &state.os_media, &dto);
+    Ok(provider)
+}
+
+#[tauri::command]
 pub async fn provider_list_accounts(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<AccountDto>, AppError> {

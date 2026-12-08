@@ -159,6 +159,7 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.3.11579264
         run: |
           npx tauri android init --ci
+          python3 scripts/configure_android_background.py
           npx tauri android build --apk --ci --target aarch64 armv7
 
       - name: Align and sign Android APK

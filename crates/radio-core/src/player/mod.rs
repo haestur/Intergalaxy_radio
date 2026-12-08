@@ -83,6 +83,7 @@ impl AudioSink for NullAudioSink {
 #[derive(Debug, Default, Clone)]
 pub struct PlayerController {
     state: PlayerStateDto,
+    global_preferred_provider: Option<ProviderId>,
     preferred_overrides: HashMap<String, ProviderId>,
     prebuffered: HashMap<(String, ProviderId), StreamPayload>,
 }
@@ -92,6 +93,12 @@ impl PlayerController {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates the global fallback preferred provider used when a track has no explicit override.
+    pub fn set_global_preferred_provider(&mut self, provider: Option<ProviderId>) {
+        self.global_preferred_provider = provider;
+        self.prebuffered.clear();
     }
 
     /// Returns a cloned snapshot of the current player state.
@@ -304,7 +311,11 @@ impl PlayerController {
         let Some(next_track) = self.state.queue_tracks.get(idx + 1).cloned() else {
             return false;
         };
-        let pref = self.preferred_overrides.get(&next_track.id).copied();
+        let pref = self
+            .preferred_overrides
+            .get(&next_track.id)
+            .copied()
+            .or(self.global_preferred_provider);
         let candidates = ordered_sources(&next_track, pref);
         for src in candidates {
             if self
@@ -343,7 +354,11 @@ impl PlayerController {
             ));
         };
 
-        let preferred = self.preferred_overrides.get(&track.id).copied();
+        let preferred = self
+            .preferred_overrides
+            .get(&track.id)
+            .copied()
+            .or(self.global_preferred_provider);
         let candidates = ordered_sources(&track, preferred);
         if candidates.is_empty() {
             return Err(PlayerError::NoPlayableSource { track_id: track.id });

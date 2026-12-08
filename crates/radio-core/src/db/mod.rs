@@ -1105,6 +1105,39 @@ impl Database {
         })
     }
 
+    /// Reads the globally preferred streaming provider (if set by the user).
+    pub async fn get_preferred_provider(&self) -> Result<Option<ProviderId>, StorageError> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM app_settings WHERE key = 'preferred_provider'")
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((raw,)) = row else {
+            return Ok(None);
+        };
+        Ok(ProviderId::from_db_str(raw.trim()))
+    }
+
+    /// Persists (or clears when `None`) the globally preferred streaming provider.
+    pub async fn set_preferred_provider(
+        &self,
+        provider: Option<ProviderId>,
+    ) -> Result<(), StorageError> {
+        if let Some(pid) = provider {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value) VALUES ('preferred_provider', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(pid.as_str())
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM app_settings WHERE key = 'preferred_provider'")
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Fetches canonical tracks by IDs in the exact caller-supplied order.
     pub async fn get_tracks_by_ids(
         &self,
@@ -1958,5 +1991,41 @@ mod tests {
             .await
             .expect("toggle like");
         assert!(!toggled.is_liked);
+    }
+
+    #[tokio::test]
+    async fn stores_single_global_preferred_provider() {
+        let db = Database::connect_in_memory()
+            .await
+            .expect("in-memory db init");
+
+        assert_eq!(
+            db.get_preferred_provider().await.expect("get empty pref"),
+            None
+        );
+
+        db.set_preferred_provider(Some(ProviderId::Vk))
+            .await
+            .expect("set vk pref");
+        assert_eq!(
+            db.get_preferred_provider().await.expect("get vk pref"),
+            Some(ProviderId::Vk)
+        );
+
+        db.set_preferred_provider(Some(ProviderId::Yandex))
+            .await
+            .expect("replace ym pref");
+        assert_eq!(
+            db.get_preferred_provider().await.expect("get ym pref"),
+            Some(ProviderId::Yandex)
+        );
+
+        db.set_preferred_provider(None)
+            .await
+            .expect("clear pref");
+        assert_eq!(
+            db.get_preferred_provider().await.expect("get cleared pref"),
+            None
+        );
     }
 }

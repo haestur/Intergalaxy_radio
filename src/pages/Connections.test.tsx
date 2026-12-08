@@ -64,7 +64,20 @@ describe("ConnectionsPage", () => {
     });
 
     expect(await screen.findByText("Космонавт")).toBeInTheDocument();
+
+    const prefSpy = vi
+      .spyOn(tauriApi, "setPreferredProvider")
+      .mockResolvedValue("vk");
+    const vkStar = screen.getByRole("button", {
+      name: "Сделать VK Музыка предпочитаемым",
+    });
+    fireEvent.click(vkStar);
+    await vi.waitFor(() => {
+      expect(prefSpy).toHaveBeenCalledWith("vk");
+    });
+
     browserSpy.mockRestore();
     connectSpy.mockRestore();
+    prefSpy.mockRestore();
   });
 });

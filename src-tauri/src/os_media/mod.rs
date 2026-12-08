@@ -202,15 +202,15 @@ mod desktop {
 mod android {
     use tokio::sync::mpsc;
 
-    use radio_core::models::PlayerStateDto;
+    use radio_core::models::{PlaybackStatus, PlayerStateDto};
 
     use super::OsMediaAction;
 
-    /// No-op OS media controls bridge for Android builds.
+    /// Android background `MediaSession` & Foreground Service notification bridge.
     pub struct OsMediaBridge;
 
     impl OsMediaBridge {
-        /// Creates a no-op media bridge on Android.
+        /// Creates a media bridge wired to Android's native `RadioMediaService`.
         pub fn new(
             _window: Option<&tauri::WebviewWindow>,
             _action_tx: mpsc::UnboundedSender<OsMediaAction>,
@@ -218,9 +218,23 @@ mod android {
             Self
         }
 
-        /// Mirrors state updates when Android `MediaSession` native glue is attached.
+        /// Publishes metadata and transport state to the Android Foreground Service notification.
         pub fn sync_state(&self, state: &PlayerStateDto) {
-            let _ = (&state.status, &state.current_track);
+            let (title, artist, duration_ms) = match &state.current_track {
+                Some(t) => (t.title.as_str(), t.artist_names.as_str(), t.duration_ms),
+                None => ("Межгалактическое радио", "", 0),
+            };
+            let playing = matches!(
+                state.status,
+                PlaybackStatus::Playing | PlaybackStatus::Buffering
+            );
+            crate::android_media::update_metadata(
+                title,
+                artist,
+                duration_ms,
+                playing,
+                state.position_ms,
+            );
         }
     }
 }

@@ -10,6 +10,7 @@ import type {
 
 export interface AccountsState {
   accounts: AccountDto[];
+  preferredProvider: ProviderId | null;
   isLoading: boolean;
   connectingProvider: ProviderId | null;
   error: string | null;
@@ -19,6 +20,7 @@ export interface AccountsState {
 
 const [accountsState, setAccountsState] = createStore<AccountsState>({
   accounts: [],
+  preferredProvider: null,
   isLoading: false,
   connectingProvider: null,
   error: null,
@@ -30,12 +32,31 @@ export async function loadAccounts(): Promise<void> {
   setAccountsState("isLoading", true);
   setAccountsState("error", null);
   try {
-    const accounts = await tauriApi.listAccounts();
+    const [accounts, preferred] = await Promise.all([
+      tauriApi.listAccounts(),
+      tauriApi.getPreferredProvider(),
+    ]);
     setAccountsState("accounts", accounts);
+    setAccountsState("preferredProvider", preferred);
   } catch (err) {
     setAccountsState("error", extractErrorMessage(err));
   } finally {
     setAccountsState("isLoading", false);
+  }
+}
+
+export async function setPreferredProvider(
+  provider: ProviderId | null,
+): Promise<void> {
+  const prev = accountsState.preferredProvider;
+  setAccountsState("preferredProvider", provider);
+  setAccountsState("error", null);
+  try {
+    const saved = await tauriApi.setPreferredProvider(provider);
+    setAccountsState("preferredProvider", saved);
+  } catch (err) {
+    setAccountsState("preferredProvider", prev);
+    setAccountsState("error", extractErrorMessage(err));
   }
 }
 

@@ -316,7 +316,6 @@ mod desktop_rodio {
 pub struct HybridAudioSink {
     proxy: Arc<ProxyState>,
     using_native: AtomicBool,
-    #[cfg(not(target_os = "android"))]
     volume_bits: AtomicU64,
     #[cfg(not(target_os = "android"))]
     rodio: desktop_rodio::DesktopRodioHandle,
@@ -363,14 +362,12 @@ impl HybridAudioSink {
         Ok(Self {
             proxy,
             using_native: AtomicBool::new(false),
-            #[cfg(not(target_os = "android"))]
             volume_bits: AtomicU64::new(1.0_f64.to_bits()),
             #[cfg(not(target_os = "android"))]
             rodio,
         })
     }
 
-    #[cfg(not(target_os = "android"))]
     fn current_volume(&self) -> f32 {
         (f64::from_bits(self.volume_bits.load(Ordering::Relaxed)) as f32).clamp(0.0, 1.0)
     }
@@ -576,17 +573,36 @@ impl AudioSink for HybridAudioSink {
         }
 
         #[cfg(target_os = "android")]
-        let _ = browser_only;
+        {
+            let _ = browser_only;
+            crate::android_media::stop();
+            let seq = self.set_proxy_target(url.clone(), headers.clone()).await;
+            let proxy_url = self.proxy_url_for(seq, is_hls);
+            let vol = self.current_volume();
+            if crate::android_media::play_url(&proxy_url, vol) {
+                self.using_native.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+            self.using_native.store(false, Ordering::Relaxed);
+            return Ok(Some(proxy_url));
+        }
 
-        self.using_native.store(false, Ordering::Relaxed);
-        let seq = self.set_proxy_target(url.clone(), headers.clone()).await;
-        Ok(Some(self.proxy_url_for(seq, is_hls)))
+        #[cfg(not(target_os = "android"))]
+        {
+            self.using_native.store(false, Ordering::Relaxed);
+            let seq = self.set_proxy_target(url.clone(), headers.clone()).await;
+            Ok(Some(self.proxy_url_for(seq, is_hls)))
+        }
     }
 
     async fn pause(&self) -> Result<(), PlayerError> {
         #[cfg(not(target_os = "android"))]
         if self.using_native.load(Ordering::Relaxed) {
             self.rodio.pause();
+        }
+        #[cfg(target_os = "android")]
+        if self.using_native.load(Ordering::Relaxed) {
+            crate::android_media::pause();
         }
         Ok(())
     }
@@ -595,6 +611,10 @@ impl AudioSink for HybridAudioSink {
         #[cfg(not(target_os = "android"))]
         if self.using_native.load(Ordering::Relaxed) {
             self.rodio.resume();
+        }
+        #[cfg(target_os = "android")]
+        if self.using_native.load(Ordering::Relaxed) {
+            crate::android_media::resume();
         }
         Ok(())
     }
@@ -607,28 +627,32 @@ impl AudioSink for HybridAudioSink {
             }
         }
         #[cfg(target_os = "android")]
-        let _ = position_ms;
+        if self.using_native.load(Ordering::Relaxed) {
+            crate::android_media::seek(position_ms);
+        }
         Ok(())
     }
 
     async fn set_volume(&self, volume: f32) -> Result<(), PlayerError> {
         let clamped = volume.clamp(0.0, 1.0);
+        self.volume_bits
+            .store((clamped as f64).to_bits(), Ordering::Relaxed);
         #[cfg(not(target_os = "android"))]
-        {
-            self.volume_bits
-                .store((clamped as f64).to_bits(), Ordering::Relaxed);
-            if self.using_native.load(Ordering::Relaxed) {
-                self.rodio.set_volume(clamped);
-            }
+        if self.using_native.load(Ordering::Relaxed) {
+            self.rodio.set_volume(clamped);
         }
         #[cfg(target_os = "android")]
-        let _ = clamped;
+        if self.using_native.load(Ordering::Relaxed) {
+            crate::android_media::set_volume(clamped);
+        }
         Ok(())
     }
 
     async fn stop(&self) -> Result<(), PlayerError> {
         #[cfg(not(target_os = "android"))]
         self.rodio.stop();
+        #[cfg(target_os = "android")]
+        crate::android_media::stop();
         self.using_native.store(false, Ordering::Relaxed);
         self.clear_proxy_target().await;
         Ok(())
@@ -639,6 +663,10 @@ impl AudioSink for HybridAudioSink {
         if self.using_native.load(Ordering::Relaxed) {
             return self.rodio.position_ms();
         }
+        #[cfg(target_os = "android")]
+        if self.using_native.load(Ordering::Relaxed) {
+            return crate::android_media::position_ms();
+        }
         None
     }
 
@@ -646,6 +674,10 @@ impl AudioSink for HybridAudioSink {
         #[cfg(not(target_os = "android"))]
         if self.using_native.load(Ordering::Relaxed) {
             return self.rodio.is_finished();
+        }
+        #[cfg(target_os = "android")]
+        if self.using_native.load(Ordering::Relaxed) {
+            return crate::android_media::consume_completed();
         }
         false
     }

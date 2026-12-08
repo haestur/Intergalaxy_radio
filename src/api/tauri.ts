@@ -24,6 +24,18 @@ function hasTauriRuntime(): boolean {
 }
 
 export const tauriApi = {
+  async getPreferredProvider(): Promise<ProviderId | null> {
+    if (!hasTauriRuntime()) return null;
+    return invoke<ProviderId | null>("provider_get_preferred");
+  },
+
+  async setPreferredProvider(
+    provider: ProviderId | null,
+  ): Promise<ProviderId | null> {
+    if (!hasTauriRuntime()) return provider;
+    return invoke<ProviderId | null>("provider_set_preferred", { provider });
+  },
+
   async listAccounts(): Promise<AccountDto[]> {
     if (!hasTauriRuntime()) return [];
     return invoke<AccountDto[]>("provider_list_accounts");

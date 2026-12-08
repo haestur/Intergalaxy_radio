@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(not(desktop))]
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,7 +14,11 @@ use radio_core::providers::connect_provider;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::webview::PageLoadEvent;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+#[cfg(not(desktop))]
+use tauri::webview::PageLoadPayload;
+use tauri::{Emitter, Manager, WebviewUrl};
+#[cfg(desktop)]
+use tauri::{WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
@@ -31,58 +37,144 @@ pub struct BrowserAuthResult {
     pub error: Option<String>,
 }
 
+#[cfg(not(desktop))]
+struct MobileAuthSession {
+    provider: ProviderId,
+    dev_jwt: Option<String>,
+    return_url: Url,
+    completed: Arc<AtomicBool>,
+}
+
+#[cfg(not(desktop))]
+static MOBILE_AUTH: OnceLock<StdMutex<Option<MobileAuthSession>>> = OnceLock::new();
+
+#[cfg(not(desktop))]
+fn mobile_auth_slot() -> &'static StdMutex<Option<MobileAuthSession>> {
+    MOBILE_AUTH.get_or_init(|| StdMutex::new(None))
+}
+
+/// Global `on_page_load` hook used on mobile to capture OAuth redirects and session cookies.
+#[cfg(not(desktop))]
+pub fn handle_global_page_load(webview: &tauri::Webview, payload: &PageLoadPayload<'_>) {
+    if payload.event() != PageLoadEvent::Finished {
+        return;
+    }
+    let snapshot = {
+        let Ok(guard) = mobile_auth_slot().lock() else {
+            return;
+        };
+        guard.as_ref().map(|s| {
+            (
+                s.provider,
+                s.dev_jwt.clone(),
+                s.return_url.clone(),
+                Arc::clone(&s.completed),
+            )
+        })
+    };
+    let Some((provider, dev_jwt, return_url, completed)) = snapshot else {
+        return;
+    };
+
+    let url = payload.url().clone();
+    if url.host_str() == return_url.host_str() && url.scheme() == return_url.scheme() {
+        if !completed.swap(true, Ordering::SeqCst) {
+            if let Ok(mut guard) = mobile_auth_slot().lock() {
+                *guard = None;
+            }
+            let _ = webview.app_handle().emit(
+                "auth://browser-completed",
+                BrowserAuthResult {
+                    provider,
+                    account: None,
+                    error: None,
+                },
+            );
+        }
+        return;
+    }
+
+    if provider == ProviderId::Yandex {
+        if let Some(token) = extract_oauth_token_from_url(&url) {
+            if !completed.swap(true, Ordering::SeqCst) {
+                if let Ok(mut guard) = mobile_auth_slot().lock() {
+                    *guard = None;
+                }
+                let app_handle = webview.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    complete_auth(
+                        &app_handle,
+                        provider,
+                        AuthPayload::Token {
+                            access_token: token,
+                            refresh_token: None,
+                        },
+                    )
+                    .await;
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.navigate(return_url);
+                    }
+                });
+            }
+            return;
+        }
+    }
+
+    if completed.load(Ordering::SeqCst) {
+        return;
+    }
+    let app_handle = webview.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(main_win) = app_handle.get_webview_window("main") else {
+            return;
+        };
+        let win_clone = main_win.clone();
+        let maybe_payload = tokio::task::spawn_blocking(move || {
+            extract_cookie_auth_for_provider(&win_clone, &url, provider, dev_jwt.as_deref())
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(auth_payload) = maybe_payload {
+            if !completed.swap(true, Ordering::SeqCst) {
+                if let Ok(mut guard) = mobile_auth_slot().lock() {
+                    *guard = None;
+                }
+                complete_auth(&app_handle, provider, auth_payload).await;
+                let _ = main_win.navigate(return_url);
+            }
+        }
+    });
+}
+
+/// No-op global `on_page_load` hook on desktop (desktop uses dedicated incognito popups).
+#[cfg(desktop)]
+pub fn handle_global_page_load(
+    _webview: &tauri::Webview,
+    payload: &tauri::webview::PageLoadPayload<'_>,
+) {
+    let _ = payload.event();
+}
+
 /// Starts an interactive browser/WebView sign-in flow for the selected provider.
+#[cfg(desktop)]
 pub async fn start_browser_auth(
     app: tauri::AppHandle,
     provider: ProviderId,
     client_id: Option<String>,
     developer_jwt: Option<String>,
 ) -> Result<(), AppError> {
-    let clean_client_id = client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let clean_dev_jwt = developer_jwt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let (clean_client_id, clean_dev_jwt) = normalize_auth_params(&client_id, &developer_jwt);
 
     if provider == ProviderId::Spotify {
         let cid = clean_client_id
-            .ok_or_else(|| {
-                AppError::new(
-                    "VALIDATION_ERROR",
-                    "Для Spotify OAuth PKCE укажите Client ID вашего приложения Spotify Developer",
-                    Some(ProviderId::Spotify),
-                )
-            })?
+            .ok_or_else(spotify_missing_client_id_err)?
             .to_owned();
         return start_spotify_pkce_auth(app, cid).await;
     }
 
-    let login_url = match provider {
-        ProviderId::Yandex => {
-            let cid = clean_client_id.unwrap_or(DEFAULT_YANDEX_CLIENT_ID);
-            format!(
-                "https://oauth.yandex.ru/authorize?response_type=token&client_id={cid}&force_confirm=yes"
-            )
-        }
-        ProviderId::Vk => "https://vk.com/music".to_owned(),
-        ProviderId::Ytmusic => "https://music.youtube.com".to_owned(),
-        ProviderId::Soundcloud => "https://soundcloud.com/signin".to_owned(),
-        ProviderId::Apple => "https://music.apple.com".to_owned(),
-        ProviderId::Spotify => unreachable!(),
-    };
-
-    let parsed_url = Url::parse(&login_url).map_err(|err| {
-        AppError::new(
-            "VALIDATION_ERROR",
-            format!("некорректный URL авторизации: {err}"),
-            Some(provider),
-        )
-    })?;
-
+    let parsed_url = build_login_url(provider, clean_client_id)?;
     let window_label = format!("auth-{}", provider.as_str());
     if let Some(existing) = app.get_webview_window(&window_label) {
         let _ = existing.close();
@@ -105,19 +197,11 @@ pub async fn start_browser_auth(
     let completed_for_poll = Arc::clone(&completed);
     let dev_jwt_for_poll = clean_dev_jwt;
 
-    #[allow(unused_mut)]
-    let mut builder =
-        WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url));
-    #[cfg(desktop)]
-    {
-        let title = format!("Вход — {}", provider_title(provider));
-        builder = builder
-            .title(title)
-            .inner_size(520.0, 720.0)
-            .incognito(true);
-    }
-
-    let auth_win = builder
+    let title = format!("Вход — {}", provider_title(provider));
+    let auth_win = WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url))
+        .title(title)
+        .inner_size(520.0, 720.0)
+        .incognito(true)
         .on_navigation(move |url| {
             if provider == ProviderId::Yandex {
                 if let Some(token) = extract_oauth_token_from_url(url) {
@@ -269,6 +353,157 @@ pub async fn start_browser_auth(
     Ok(())
 }
 
+/// Starts an interactive WebView sign-in flow on Android by navigating the main WebView.
+#[cfg(not(desktop))]
+pub async fn start_browser_auth(
+    app: tauri::AppHandle,
+    provider: ProviderId,
+    client_id: Option<String>,
+    developer_jwt: Option<String>,
+) -> Result<(), AppError> {
+    let (clean_client_id, clean_dev_jwt) = normalize_auth_params(&client_id, &developer_jwt);
+
+    if provider == ProviderId::Spotify {
+        let cid = clean_client_id
+            .ok_or_else(spotify_missing_client_id_err)?
+            .to_owned();
+        return start_spotify_pkce_auth(app, cid).await;
+    }
+
+    let parsed_url = build_login_url(provider, clean_client_id)?;
+    let main_win = app.get_webview_window("main").ok_or_else(|| {
+        AppError::new(
+            "WINDOW_ERROR",
+            "главное окно приложения недоступно",
+            Some(provider),
+        )
+    })?;
+    let return_url = match main_win.url() {
+        Ok(u) => u,
+        Err(_) => Url::parse("http://tauri.localhost/")
+            .map_err(|err| AppError::new("URL_ERROR", err.to_string(), Some(provider)))?,
+    };
+    let completed = Arc::new(AtomicBool::new(false));
+
+    if let Ok(mut guard) = mobile_auth_slot().lock() {
+        *guard = Some(MobileAuthSession {
+            provider,
+            dev_jwt: clean_dev_jwt.clone(),
+            return_url: return_url.clone(),
+            completed: Arc::clone(&completed),
+        });
+    }
+
+    main_win.navigate(parsed_url).map_err(|err| {
+        if let Ok(mut guard) = mobile_auth_slot().lock() {
+            *guard = None;
+        }
+        AppError::new(
+            "WINDOW_ERROR",
+            format!("не удалось открыть страницу авторизации: {err}"),
+            Some(provider),
+        )
+    })?;
+
+    if matches!(
+        provider,
+        ProviderId::Vk | ProviderId::Ytmusic | ProviderId::Soundcloud | ProviderId::Apple
+    ) {
+        let app_for_poll = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(900));
+            for _ in 0..200 {
+                interval.tick().await;
+                if completed.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Some(win) = app_for_poll.get_webview_window("main") else {
+                    break;
+                };
+                let Ok(current_url) = win.url() else {
+                    continue;
+                };
+                if current_url.host_str() == return_url.host_str() {
+                    continue;
+                }
+                let dev_jwt_clone = clean_dev_jwt.clone();
+                let win_for_check = win.clone();
+                let maybe_payload = tokio::task::spawn_blocking(move || {
+                    extract_cookie_auth_for_provider(
+                        &win_for_check,
+                        &current_url,
+                        provider,
+                        dev_jwt_clone.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(auth_payload) = maybe_payload {
+                    if !completed.swap(true, Ordering::SeqCst) {
+                        if let Ok(mut guard) = mobile_auth_slot().lock() {
+                            *guard = None;
+                        }
+                        complete_auth(&app_for_poll, provider, auth_payload).await;
+                        let _ = win.navigate(return_url);
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+fn normalize_auth_params<'a>(
+    client_id: &'a Option<String>,
+    developer_jwt: &'a Option<String>,
+) -> (Option<&'a str>, Option<String>) {
+    let clean_client_id = client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_dev_jwt = developer_jwt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (clean_client_id, clean_dev_jwt)
+}
+
+fn spotify_missing_client_id_err() -> AppError {
+    AppError::new(
+        "VALIDATION_ERROR",
+        "Для Spotify OAuth PKCE укажите Client ID вашего приложения Spotify Developer",
+        Some(ProviderId::Spotify),
+    )
+}
+
+fn build_login_url(provider: ProviderId, clean_client_id: Option<&str>) -> Result<Url, AppError> {
+    let login_url = match provider {
+        ProviderId::Yandex => {
+            let cid = clean_client_id.unwrap_or(DEFAULT_YANDEX_CLIENT_ID);
+            format!(
+                "https://oauth.yandex.ru/authorize?response_type=token&client_id={cid}&force_confirm=yes"
+            )
+        }
+        ProviderId::Vk => "https://vk.com/music".to_owned(),
+        ProviderId::Ytmusic => "https://music.youtube.com".to_owned(),
+        ProviderId::Soundcloud => "https://soundcloud.com/signin".to_owned(),
+        ProviderId::Apple => "https://music.apple.com".to_owned(),
+        ProviderId::Spotify => "https://accounts.spotify.com/authorize".to_owned(),
+    };
+    Url::parse(&login_url).map_err(|err| {
+        AppError::new(
+            "VALIDATION_ERROR",
+            format!("некорректный URL авторизации: {err}"),
+            Some(provider),
+        )
+    })
+}
+
 async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Result<(), AppError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
         AppError::new(
@@ -310,29 +545,46 @@ async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Re
         .append_pair("code_challenge_method", "S256")
         .append_pair("code_challenge", &code_challenge);
 
-    let window_label = "auth-spotify".to_owned();
-    if let Some(existing) = app.get_webview_window(&window_label) {
-        let _ = existing.close();
-    }
-
-    #[allow(unused_mut)]
-    let mut builder =
-        WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(auth_url));
     #[cfg(desktop)]
-    {
-        builder = builder
+    let return_url: Option<Url> = {
+        let window_label = "auth-spotify".to_owned();
+        if let Some(existing) = app.get_webview_window(&window_label) {
+            let _ = existing.close();
+        }
+        WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(auth_url))
             .title("Вход — Spotify")
             .inner_size(520.0, 720.0)
-            .incognito(true);
-    }
+            .incognito(true)
+            .build()
+            .map_err(|err| {
+                AppError::new(
+                    "WINDOW_ERROR",
+                    format!("не удалось открыть окно Spotify OAuth: {err}"),
+                    Some(ProviderId::Spotify),
+                )
+            })?;
+        None
+    };
 
-    builder.build().map_err(|err| {
-        AppError::new(
-            "WINDOW_ERROR",
-            format!("не удалось открыть окно Spotify OAuth: {err}"),
-            Some(ProviderId::Spotify),
-        )
-    })?;
+    #[cfg(not(desktop))]
+    let return_url: Option<Url> = {
+        let main_win = app.get_webview_window("main").ok_or_else(|| {
+            AppError::new(
+                "WINDOW_ERROR",
+                "главное окно приложения недоступно",
+                Some(ProviderId::Spotify),
+            )
+        })?;
+        let ret = main_win.url().ok();
+        main_win.navigate(auth_url).map_err(|err| {
+            AppError::new(
+                "WINDOW_ERROR",
+                format!("не удалось открыть страницу Spotify OAuth: {err}"),
+                Some(ProviderId::Spotify),
+            )
+        })?;
+        ret
+    };
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -371,7 +623,8 @@ async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Re
             Err(_) => Err("Время ожидания входа Spotify истекло".to_owned()),
         };
 
-        if let Some(win) = app_handle.get_webview_window(&window_label) {
+        #[cfg(desktop)]
+        if let Some(win) = app_handle.get_webview_window("auth-spotify") {
             let _ = win.close();
         }
 
@@ -398,6 +651,12 @@ async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Re
                         error: Some(err_msg),
                     },
                 );
+            }
+        }
+
+        if let Some(ret) = return_url {
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.navigate(ret);
             }
         }
     });

@@ -6,6 +6,7 @@ import {
   connectAccount,
   disconnectAccount,
   runProviderDiagnostic,
+  setPreferredProvider,
   startBrowserSignIn,
 } from "../stores/accountsStore";
 
@@ -150,6 +151,8 @@ export const ConnectionsPage: Component = () => {
               account()?.status === "expired" ||
               accountsState.expiredProviders.includes(entry.id);
             const diagnostic = () => accountsState.diagnostics[entry.id];
+            const isPreferred = () =>
+              accountsState.preferredProvider === entry.id;
 
             return (
               <article class="flex flex-col justify-between gap-4 rounded-xl border border-border-subtle bg-bg-surface p-4">
@@ -162,10 +165,38 @@ export const ConnectionsPage: Component = () => {
                       {account()?.displayName ?? entry.hint}
                     </p>
                   </div>
-                  <ProviderBadge
-                    provider={entry.id}
-                    active={account()?.status === "active" && !isExpired()}
-                  />
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label={
+                        isPreferred()
+                          ? `Убрать ${meta().label} из предпочитаемых`
+                          : `Сделать ${meta().label} предпочитаемым`
+                      }
+                      aria-pressed={isPreferred()}
+                      title={
+                        isPreferred()
+                          ? "Предпочитаемый сервис по умолчанию (нажмите чтобы сбросить)"
+                          : "Сделать предпочитаемым сервисом по умолчанию"
+                      }
+                      onClick={() => {
+                        void setPreferredProvider(
+                          isPreferred() ? null : entry.id,
+                        );
+                      }}
+                      class={`inline-flex min-h-8 min-w-8 items-center justify-center rounded-md border text-sm transition-colors ${
+                        isPreferred()
+                          ? "border-amber-400/60 bg-amber-400/15 text-amber-300"
+                          : "border-border-subtle bg-bg-base text-text-secondary hover:bg-bg-hover hover:text-amber-200"
+                      }`}
+                    >
+                      {isPreferred() ? "★" : "☆"}
+                    </button>
+                    <ProviderBadge
+                      provider={entry.id}
+                      active={account()?.status === "active" && !isExpired()}
+                    />
+                  </div>
                 </div>
 
                 {/* Browser auth parameter prompt for Spotify (Client ID) / Apple (Developer JWT) */}

@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+mod android_media;
 mod audio;
 mod auth_browser;
 mod commands;
@@ -30,6 +32,9 @@ pub fn run() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let builder = tauri::Builder::default()
+        .on_page_load(|webview, payload| {
+            auth_browser::handle_global_page_load(webview, payload);
+        })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -37,6 +42,9 @@ pub fn run() {
 
             let db = tauri::async_runtime::block_on(Database::connect(&db_path))
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+            let initial_pref = tauri::async_runtime::block_on(db.get_preferred_provider())
+                .ok()
+                .flatten();
 
             let secrets: Arc<dyn SecretStore> = Arc::new(PlatformSecretStore::new(&data_dir));
             let providers = ProviderRegistry::with_default_providers(Arc::clone(&secrets))
@@ -49,13 +57,20 @@ pub fn run() {
 
             let (media_tx, media_rx) = mpsc::unbounded_channel();
             let main_win = app.webview_windows().into_values().next();
-            let os_media = Arc::new(OsMediaBridge::new(main_win.as_ref(), media_tx));
+            #[cfg(target_os = "android")]
+            if let Some(ref win) = main_win {
+                android_media::init_bridge(win);
+            }
+            let os_media = Arc::new(OsMediaBridge::new(main_win.as_ref(), media_tx.clone()));
+
+            let mut controller = PlayerController::new();
+            controller.set_global_preferred_provider(initial_pref);
 
             app.manage(AppState {
                 db,
                 secrets,
                 providers,
-                player: Mutex::new(PlayerController::new()),
+                player: Mutex::new(controller),
                 audio_sink,
                 os_media,
                 last_prebuffer_track: Mutex::new(None),
@@ -65,11 +80,13 @@ pub fn run() {
             tauri::async_runtime::spawn(run_os_media_loop(handle_for_media, media_rx));
 
             let handle_for_ticker = app.handle().clone();
-            tauri::async_runtime::spawn(run_playback_ticker(handle_for_ticker));
+            tauri::async_runtime::spawn(run_playback_ticker(handle_for_ticker, media_tx));
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::provider_get_preferred,
+            commands::provider_set_preferred,
             commands::provider_list_accounts,
             commands::provider_connect,
             commands::provider_start_browser_auth,
@@ -161,12 +178,23 @@ async fn run_os_media_loop(app: tauri::AppHandle, mut rx: mpsc::UnboundedReceive
     }
 }
 
-async fn run_playback_ticker(app: tauri::AppHandle) {
+async fn run_playback_ticker(
+    app: tauri::AppHandle,
+    media_tx: mpsc::UnboundedSender<OsMediaAction>,
+) {
+    #[cfg(not(target_os = "android"))]
+    let _ = media_tx;
+
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     let mut last_emitted_pos: Option<u64> = None;
 
     loop {
         interval.tick().await;
+        #[cfg(target_os = "android")]
+        while let Some(action) = android_media::poll_action() {
+            let _ = media_tx.send(action);
+        }
+
         let state = app.state::<AppState>();
         let Ok(mut guard) = state.player.try_lock() else {
             continue;
