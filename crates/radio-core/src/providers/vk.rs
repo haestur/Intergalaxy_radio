@@ -1693,10 +1693,7 @@ fn decode_vk_unmasked_url(raw_url: &str, vk_user_id: i64) -> Result<String, Prov
                     }
                     "x" => {
                         if let Some(key_ch) = arg.bytes().next() {
-                            current = current
-                                .bytes()
-                                .map(|b| char::from(b ^ key_ch))
-                                .collect();
+                            current = current.bytes().map(|b| char::from(b ^ key_ch)).collect();
                         }
                     }
                     _ => {}
@@ -1772,7 +1769,12 @@ mod tests {
             STANDARD
                 .encode(s.as_bytes())
                 .chars()
-                .map(|c| STD_ALPHA.find(c).and_then(|i| VK_ALPHA.chars().nth(i)).unwrap_or(c))
+                .map(|c| {
+                    STD_ALPHA
+                        .find(c)
+                        .and_then(|i| VK_ALPHA.chars().nth(i))
+                        .unwrap_or(c)
+                })
                 .collect()
         };
         let rev_url: String = "https://cdn.example.vk/song.mp3".chars().rev().collect();

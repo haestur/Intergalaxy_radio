@@ -184,12 +184,7 @@ pub async fn start_browser_auth(
             tauri::async_runtime::spawn(async move {
                 let win_clone = window.clone();
                 let maybe_payload = tokio::task::spawn_blocking(move || {
-                    extract_cookie_auth_for_provider(
-                        &win_clone,
-                        &url,
-                        provider,
-                        dev_jwt.as_deref(),
-                    )
+                    extract_cookie_auth_for_provider(&win_clone, &url, provider, dev_jwt.as_deref())
                 })
                 .await
                 .ok()
@@ -471,12 +466,7 @@ fn fetch_cookies_for_url(window: &tauri::WebviewWindow, url: &Url) -> Vec<(Strin
             let cookie_str = (|| -> Option<String> {
                 let cls = env.find_class("android/webkit/CookieManager").ok()?;
                 let mgr = env
-                    .call_static_method(
-                        cls,
-                        "getInstance",
-                        "()Landroid/webkit/CookieManager;",
-                        &[],
-                    )
+                    .call_static_method(cls, "getInstance", "()Landroid/webkit/CookieManager;", &[])
                     .ok()?
                     .l()
                     .ok()?;
@@ -503,7 +493,9 @@ fn fetch_cookies_for_url(window: &tauri::WebviewWindow, url: &Url) -> Vec<(Strin
     if res.is_err() {
         return Vec::new();
     }
-    let raw = rx.recv_timeout(Duration::from_millis(800)).unwrap_or_default();
+    let raw = rx
+        .recv_timeout(Duration::from_millis(800))
+        .unwrap_or_default();
     raw.split(';')
         .filter_map(|part| {
             let (name, val) = part.trim().split_once('=')?;

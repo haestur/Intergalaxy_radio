@@ -478,9 +478,13 @@ impl HybridAudioSink {
             let seg_url = base_url.join(line).map_err(|err| {
                 PlayerError::AudioBackend(format!("invalid HLS segment URL: {err}"))
             })?;
-            let mut seg_bytes =
-                fetch_bytes_checked(&self.proxy.http, seg_url.as_str(), headers, 16 * 1024 * 1024)
-                    .await?;
+            let mut seg_bytes = fetch_bytes_checked(
+                &self.proxy.http,
+                seg_url.as_str(),
+                headers,
+                16 * 1024 * 1024,
+            )
+            .await?;
 
             if let Some(key_info) = &active_key {
                 let key_bytes = if let Some(cached) = cached_keys.get(&key_info.uri) {
@@ -669,7 +673,9 @@ async fn fetch_bytes_checked(
         .map_err(|err| PlayerError::AudioBackend(format!("HLS request failed: {err}")))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(PlayerError::AudioBackend(format!("HLS endpoint returned HTTP {status}")));
+        return Err(PlayerError::AudioBackend(format!(
+            "HLS endpoint returned HTTP {status}"
+        )));
     }
     let bytes = resp
         .bytes()
@@ -1260,7 +1266,10 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_owned(), "Bearer secret".to_owned());
         let seq = sink
-            .set_proxy_target(format!("http://127.0.0.1:{upstream_port}/track.mp3"), headers)
+            .set_proxy_target(
+                format!("http://127.0.0.1:{upstream_port}/track.mp3"),
+                headers,
+            )
             .await;
 
         let local_url = sink.proxy_url_for(seq, false);
