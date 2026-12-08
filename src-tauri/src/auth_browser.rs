@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 use tauri::webview::PageLoadEvent;
 #[cfg(not(desktop))]
 use tauri::webview::PageLoadPayload;
-use tauri::{Emitter, Manager, WebviewUrl};
+use tauri::{Emitter, Manager};
 #[cfg(desktop)]
-use tauri::{WebviewWindowBuilder, WindowEvent};
+use tauri::{WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;

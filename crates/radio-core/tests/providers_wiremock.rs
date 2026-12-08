@@ -183,8 +183,8 @@ async fn ytmusic_auth_search_and_direct_stream() {
             bitrate_kbps,
             ..
         } => {
-            assert_eq!(format, "opus");
-            assert_eq!(bitrate_kbps, 160);
+            assert_eq!(format, "aac");
+            assert_eq!(bitrate_kbps, 128);
         }
         other => panic!("expected DirectUrl, got {other:?}"),
     }

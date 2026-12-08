@@ -21,7 +21,7 @@ use radio_core::player::AudioSink;
 
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_os = "android"))]
-const MAX_NATIVE_AUDIO_BYTES: usize = 96 * 1024 * 1024;
+const MAX_NATIVE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ALLOWED_HLS_URLS: usize = 2048;
 
 #[derive(Clone)]
@@ -325,7 +325,8 @@ impl HybridAudioSink {
     /// Binds the ephemeral loopback proxy server on `127.0.0.1:0` and starts Desktop audio.
     pub async fn new() -> Result<Self, PlayerError> {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|err| {
                 PlayerError::AudioBackend(format!("failed to create audio http client: {err}"))
@@ -450,6 +451,7 @@ impl HybridAudioSink {
         let mut media_sequence: u64 = 0;
         let mut active_key: Option<HlsAesKey> = None;
         let mut cached_keys: HashMap<String, [u8; 16]> = HashMap::new();
+        let mut cached_maps: HashSet<String> = HashSet::new();
         let mut out_audio = Vec::with_capacity(1024 * 1024);
         let mut seg_idx: u64 = 0;
 
@@ -466,6 +468,22 @@ impl HybridAudioSink {
             }
             if line.starts_with("#EXT-X-KEY:") {
                 active_key = parse_hls_key_tag(line, &base_url)?;
+                continue;
+            }
+            if let Some(map_rest) = line.strip_prefix("#EXT-X-MAP:") {
+                let Some(map_uri) = extract_quoted_attr(map_rest, "URI") else {
+                    continue;
+                };
+                let Ok(map_url) = base_url.join(map_uri) else {
+                    continue;
+                };
+                let map_key = map_url.to_string();
+                if cached_maps.insert(map_key.clone()) {
+                    let init_bytes =
+                        fetch_bytes_checked(&self.proxy.http, &map_key, headers, 4 * 1024 * 1024)
+                            .await?;
+                    out_audio.extend_from_slice(&init_bytes);
+                }
                 continue;
             }
             if line.starts_with('#') {
@@ -554,20 +572,36 @@ impl AudioSink for HybridAudioSink {
 
         #[cfg(not(target_os = "android"))]
         if !browser_only && self.rodio.is_available() {
-            let bytes = if is_hls {
-                self.fetch_hls_audio_bytes(url, headers).await?
+            let native_bytes = if is_hls {
+                Some(self.fetch_hls_audio_bytes(url, headers).await?)
             } else {
-                self.fetch_direct_bytes(url, headers).await?
-            };
-            let volume = self.current_volume();
-            match self.rodio.play_bytes(bytes, volume) {
-                Ok(()) => {
-                    self.clear_proxy_target().await;
-                    self.using_native.store(true, Ordering::Relaxed);
-                    return Ok(None);
+                match self.fetch_direct_bytes(url, headers).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                            return Err(err);
+                        }
+                        debug!("native prebuffer skipped, streaming via proxy: {msg}");
+                        None
+                    }
                 }
-                Err(err) => {
-                    debug!("native rodio playback unavailable for stream, using proxy: {err}");
+            };
+            if let Some(bytes) = native_bytes {
+                let volume = self.current_volume();
+                match self.rodio.play_bytes(bytes, volume) {
+                    Ok(()) => {
+                        self.clear_proxy_target().await;
+                        self.using_native.store(true, Ordering::Relaxed);
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        #[cfg(not(target_os = "macos"))]
+                        if is_hls {
+                            return Err(PlayerError::AudioBackend(err));
+                        }
+                        debug!("native rodio playback unavailable for stream, using proxy: {err}");
+                    }
                 }
             }
         }
@@ -737,21 +771,40 @@ async fn resolve_hls_media_playlist(
         let base = Url::parse(&current_url).map_err(|err| {
             PlayerError::AudioBackend(format!("invalid HLS master playlist URL: {err}"))
         })?;
-        let mut saw_stream_inf = false;
-        let mut next_variant: Option<String> = None;
+        let mut audio_uri: Option<String> = None;
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            if line.starts_with("#EXT-X-STREAM-INF") {
-                saw_stream_inf = true;
+            if !line.starts_with("#EXT-X-MEDIA:") || !line.contains("TYPE=AUDIO") {
                 continue;
             }
-            if saw_stream_inf && !line.is_empty() && !line.starts_with('#') {
-                if let Ok(joined) = base.join(line) {
-                    next_variant = Some(joined.to_string());
-                    break;
-                }
+            let Some(uri) = extract_quoted_attr(line, "URI") else {
+                continue;
+            };
+            if let Ok(joined) = base.join(uri) {
+                audio_uri = Some(joined.to_string());
+                break;
             }
         }
+        let next_variant = if audio_uri.is_some() {
+            audio_uri
+        } else {
+            let mut saw_stream_inf = false;
+            let mut chosen: Option<String> = None;
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if line.starts_with("#EXT-X-STREAM-INF") {
+                    saw_stream_inf = true;
+                    continue;
+                }
+                if saw_stream_inf && !line.is_empty() && !line.starts_with('#') {
+                    if let Ok(joined) = base.join(line) {
+                        chosen = Some(joined.to_string());
+                        break;
+                    }
+                }
+            }
+            chosen
+        };
         let Some(next) = next_variant else {
             return Ok((current_url, text));
         };
@@ -760,6 +813,15 @@ async fn resolve_hls_media_playlist(
     Err(PlayerError::AudioBackend(
         "HLS master playlist exceeded variant depth".to_owned(),
     ))
+}
+
+#[cfg(not(target_os = "android"))]
+fn extract_quoted_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1007,7 +1069,29 @@ async fn handle_proxy_connection(
         }
     };
 
+    let mut range_fallback_used = false;
+    if range_header.as_deref() == Some("bytes=0-")
+        && (upstream_resp.status() == reqwest::StatusCode::FORBIDDEN
+            || upstream_resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
+    {
+        let plain_headers = build_header_map(&upstream_headers, None);
+        let retry_req = if is_head {
+            proxy.http.head(&upstream_url)
+        } else {
+            proxy.http.get(&upstream_url)
+        };
+        if let Ok(retry_resp) = retry_req.headers(plain_headers).send().await {
+            if retry_resp.status().is_success() {
+                upstream_resp = retry_resp;
+                range_fallback_used = true;
+            }
+        }
+    }
+
     let status = upstream_resp.status();
+    if !status.is_success() {
+        warn!(status = %status, "audio proxy upstream returned non-success status");
+    }
     let content_type = upstream_resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1019,12 +1103,16 @@ async fn handle_proxy_connection(
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let accept_ranges = upstream_resp
-        .headers()
-        .get(reqwest::header::ACCEPT_RANGES)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("bytes")
-        .to_owned();
+    let accept_ranges = if range_fallback_used {
+        "none".to_owned()
+    } else {
+        upstream_resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("bytes")
+            .to_owned()
+    };
     let content_len = upstream_resp.content_length();
 
     if !is_head && status.is_success() && is_hls_stream(&upstream_url, &content_type) {

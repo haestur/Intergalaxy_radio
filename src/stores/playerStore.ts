@@ -75,7 +75,9 @@ function getAudioElement(): HTMLAudioElement | null {
 
   el.addEventListener("error", () => {
     if (!loadedStreamUrl) return;
-    setPlaybackError("Ошибка воспроизведения аудиопотока");
+    const code = el.error?.code;
+    const suffix = code ? ` (код ${code})` : "";
+    setPlaybackError(`Ошибка воспроизведения аудиопотока${suffix}`);
   });
 
   audioEl = el;

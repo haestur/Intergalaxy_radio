@@ -558,23 +558,41 @@ def patch_main_activity() -> None:
     if "RadioMediaService.initAppContext" in content:
         return
 
+    init_snippet = [
+        "        RadioMediaService.initAppContext(applicationContext)",
+        "        if (android.os.Build.VERSION.SDK_INT >= 33) {",
+        "            val perm = android.Manifest.permission.POST_NOTIFICATIONS",
+        "            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {",
+        "                requestPermissions(arrayOf(perm), 2001)",
+        "            }",
+        "        }",
+    ]
+
     lines = content.splitlines()
     out = []
     inserted = False
-    for line in lines:
-        out.append(line)
-        if not inserted and line.strip().startswith("class MainActivity"):
-            out.append("    override fun onCreate(savedInstanceState: android.os.Bundle?) {")
-            out.append("        super.onCreate(savedInstanceState)")
-            out.append("        RadioMediaService.initAppContext(applicationContext)")
-            out.append("        if (android.os.Build.VERSION.SDK_INT >= 33) {")
-            out.append("            val perm = android.Manifest.permission.POST_NOTIFICATIONS")
-            out.append("            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {")
-            out.append("                requestPermissions(arrayOf(perm), 2001)")
-            out.append("            }")
-            out.append("        }")
-            out.append("    }")
-            inserted = True
+    if "fun onCreate(" in content:
+        for line in lines:
+            out.append(line)
+            if not inserted and "super.onCreate(" in line:
+                out.extend(init_snippet)
+                inserted = True
+        if not inserted:
+            out = []
+            for line in lines:
+                out.append(line)
+                if not inserted and "fun onCreate(" in line:
+                    out.extend(init_snippet)
+                    inserted = True
+    else:
+        for line in lines:
+            out.append(line)
+            if not inserted and line.strip().startswith("class MainActivity"):
+                out.append("    override fun onCreate(savedInstanceState: android.os.Bundle?) {")
+                out.append("        super.onCreate(savedInstanceState)")
+                out.extend(init_snippet)
+                out.append("    }")
+                inserted = True
     main_kt.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 

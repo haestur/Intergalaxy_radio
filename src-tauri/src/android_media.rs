@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use jni::objects::{GlobalRef, JClass, JObject, JValue};
+use jni::objects::{GlobalRef, JClass, JValue};
 use jni::JavaVM;
 use tracing::warn;
 
