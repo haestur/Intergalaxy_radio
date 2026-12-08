@@ -1593,10 +1593,11 @@ fn vk_custom_b64_decode(input: &str) -> Option<String> {
     let translated: String = input
         .chars()
         .map(|ch| {
+            let norm = if ch == ' ' { '+' } else { ch };
             VK_ALPHA
-                .find(ch)
+                .find(norm)
                 .and_then(|idx| STD_ALPHA.chars().nth(idx))
-                .unwrap_or(ch)
+                .unwrap_or(norm)
         })
         .collect();
     let pad = (4 - (translated.len() % 4)) % 4;
@@ -1663,7 +1664,12 @@ fn decode_vk_unmasked_url(raw_url: &str, vk_user_id: i64) -> Result<String, Prov
             provider: ProviderId::Vk,
             reason: "masked VK audio URL without extra parameter".to_owned(),
         })?;
-    let (first_part, ops_part) = extra.split_once('#').unwrap_or((&extra, ""));
+    let (first_part, inline_ops) = extra.split_once('#').unwrap_or((&extra, ""));
+    let ops_part = if inline_ops.is_empty() {
+        parsed.fragment().unwrap_or("")
+    } else {
+        inline_ops
+    };
     let mut current =
         vk_custom_b64_decode(first_part).ok_or_else(|| ProviderError::StreamUnavailable {
             provider: ProviderId::Vk,
