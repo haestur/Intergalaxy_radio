@@ -133,6 +133,20 @@ impl YtMusicProvider {
             if !text.contains("#EXTM3U") {
                 return Err("invalid hls manifest".to_owned());
             }
+            if let Some(first_seg) = extract_first_hls_probe_url(url, &text) {
+                let mut seg_req = self
+                    .client
+                    .get(first_seg)
+                    .header("Range", "bytes=0-1023")
+                    .timeout(Duration::from_secs(5));
+                for (k, v) in headers {
+                    seg_req = seg_req.header(k, v);
+                }
+                let seg_resp = seg_req.send().await.map_err(|e| format!("hls seg: {e}"))?;
+                if !seg_resp.status().is_success() {
+                    return Err(format!("hls seg HTTP {}", seg_resp.status()));
+                }
+            }
             return Ok(());
         }
 
@@ -166,9 +180,19 @@ impl YtMusicProvider {
         if !status.is_success() {
             return Err(format!("stream endpoint HTTP {status}"));
         }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.starts_with("text/") || content_type.contains("json") {
+            return Err(format!("unexpected stream content-type: {content_type}"));
+        }
         match resp.chunk().await {
-            Ok(Some(chunk)) if !chunk.is_empty() => Ok(()),
-            Ok(_) => Err("stream endpoint returned empty body".to_owned()),
+            Ok(Some(chunk)) if !chunk.is_empty() && !chunk.starts_with(b"<") => Ok(()),
+            Ok(Some(_)) => Err("stream endpoint returned HTML or non-media body".to_owned()),
+            Ok(None) => Err("stream endpoint returned empty body".to_owned()),
             Err(e) => Err(format!("stream chunk probe: {e}")),
         }
     }
@@ -1239,6 +1263,40 @@ struct YtmPlayerResponse {
     playability_status: Option<YtmPlayabilityStatus>,
 }
 
+fn is_playable_aac_format(f: &YtmAdaptiveFormat) -> bool {
+    matches!(f.itag, 139 | 140 | 141)
+        || (f.mime_type.starts_with("audio/mp4") && f.mime_type.contains("mp4a"))
+}
+
+fn is_playable_opus_format(f: &YtmAdaptiveFormat) -> bool {
+    matches!(f.itag, 249 | 250 | 251)
+        || (f.mime_type.starts_with("audio/webm") && f.mime_type.contains("opus"))
+}
+
+fn extract_first_hls_probe_url(manifest_url: &str, text: &str) -> Option<String> {
+    let base = reqwest::Url::parse(manifest_url).ok()?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            let Some(start) = line.find("URI=\"") else {
+                continue;
+            };
+            let rest = &line[start + 5..];
+            let Some(end) = rest.find('"') else {
+                continue;
+            };
+            return base.join(&rest[..end]).ok().map(|u| u.to_string());
+        }
+        if !line.starts_with('#') {
+            return base.join(line).ok().map(|u| u.to_string());
+        }
+    }
+    None
+}
+
 fn collect_streams_from_player(player: YtmPlayerResponse, user_agent: &str) -> Vec<StreamPayload> {
     let Some(streaming) = player.streaming_data else {
         return Vec::new();
@@ -1249,27 +1307,16 @@ fn collect_streams_from_player(player: YtmPlayerResponse, user_agent: &str) -> V
         .chain(streaming.formats)
         .filter(|f| {
             f.url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                && (f.itag == 140
-                    || f.itag == 141
-                    || f.itag == 139
-                    || f.itag == 251
-                    || f.itag == 250
-                    || f.itag == 249
-                    || f.itag == 18
-                    || f.mime_type.starts_with("audio/"))
+                && (is_playable_aac_format(f) || is_playable_opus_format(f) || f.itag == 18)
         })
         .collect();
 
     // Rank universal M4A/AAC (`itag 140`/`141`/`139`) first for rodio + WebView + Android,
-    // followed by other audio streams (WebM/Opus), then progressive MP4 (`itag 18`).
+    // followed by WebM/Opus (`itag 251`/`250`/`249`), then progressive MP4 (`itag 18`).
     formats.sort_by_key(|f| {
-        let tier: u8 = if f.itag == 140
-            || f.itag == 141
-            || f.itag == 139
-            || f.mime_type.starts_with("audio/mp4")
-        {
+        let tier: u8 = if is_playable_aac_format(f) {
             3
-        } else if f.mime_type.starts_with("audio/") {
+        } else if is_playable_opus_format(f) {
             2
         } else {
             1
@@ -1307,17 +1354,18 @@ fn collect_streams_from_player(player: YtmPlayerResponse, user_agent: &str) -> V
         });
     }
 
-    if let Some(hls_url) = streaming.hls_manifest_url.filter(|u| !u.trim().is_empty()) {
-        if seen_urls.insert(hls_url.clone()) {
-            let mut headers = HashMap::new();
-            headers.insert("User-Agent".to_owned(), user_agent.to_owned());
-            out.push(StreamPayload::DirectUrl {
-                url: hls_url,
-                format: "hls".to_owned(),
-                bitrate_kbps: 128,
-                headers,
-            });
-        }
+    if let Some(hls_url) = streaming
+        .hls_manifest_url
+        .filter(|u| !u.trim().is_empty() && !seen_urls.contains(u))
+    {
+        let mut headers = HashMap::new();
+        headers.insert("User-Agent".to_owned(), user_agent.to_owned());
+        out.push(StreamPayload::DirectUrl {
+            url: hls_url,
+            format: "hls".to_owned(),
+            bitrate_kbps: 128,
+            headers,
+        });
     }
 
     out

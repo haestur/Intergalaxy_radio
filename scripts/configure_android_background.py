@@ -5,7 +5,9 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
+TOOLS_NS = "http://schemas.android.com/tools"
 ET.register_namespace("android", ANDROID_NS)
+ET.register_namespace("tools", TOOLS_NS)
 
 MANIFEST_PATH = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
 JAVA_ROOT = Path("src-tauri/gen/android/app/src/main/java/org/intergalactic/radio")
@@ -295,12 +297,18 @@ class RadioMediaService : Service() {
         super.onCreate()
         instance = this
         appContext = applicationContext
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         createNotificationChannel()
         initMediaSession()
-        registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
-        noisyReceiverRegistered = true
-        startForeground(NOTIF_ID, buildNotification())
+        try {
+            registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+            noisyReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
+        try {
+            startForeground(NOTIF_ID, buildNotification())
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -310,7 +318,10 @@ class RadioMediaService : Service() {
             ACTION_NEXT -> pendingActions.offer(4)
             ACTION_PREV -> pendingActions.offer(5)
         }
-        startForeground(NOTIF_ID, buildNotification())
+        try {
+            startForeground(NOTIF_ID, buildNotification())
+        } catch (_: Throwable) {
+        }
         return START_STICKY
     }
 
@@ -318,7 +329,10 @@ class RadioMediaService : Service() {
 
     override fun onDestroy() {
         if (noisyReceiverRegistered) {
-            unregisterReceiver(noisyReceiver)
+            try {
+                unregisterReceiver(noisyReceiver)
+            } catch (_: Throwable) {
+            }
             noisyReceiverRegistered = false
         }
         mediaSession?.release()
@@ -507,8 +521,11 @@ class RadioMediaService : Service() {
     }
 
     private fun refreshNotification() {
-        val mgr = getSystemService(NotificationManager::class.java)
-        mgr?.notify(NOTIF_ID, buildNotification())
+        try {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr?.notify(NOTIF_ID, buildNotification())
+        } catch (_: Throwable) {
+        }
     }
 }
 """
@@ -530,9 +547,6 @@ def patch_manifest() -> None:
     app_el = root.find("application")
     if app_el is not None:
         app_el.set(f"{{{ANDROID_NS}}}usesCleartextTraffic", "true")
-        for act in app_el.findall("activity"):
-            if act.attrib.get(f"{{{ANDROID_NS}}}name") == ".MainActivity":
-                act.set(f"{{{ANDROID_NS}}}launchMode", "singleTask")
         services = {
             srv.attrib.get(f"{{{ANDROID_NS}}}name")
             for srv in app_el.findall("service")
@@ -559,12 +573,9 @@ def patch_main_activity() -> None:
         return
 
     init_snippet = [
-        "        RadioMediaService.initAppContext(applicationContext)",
-        "        if (android.os.Build.VERSION.SDK_INT >= 33) {",
-        "            val perm = android.Manifest.permission.POST_NOTIFICATIONS",
-        "            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {",
-        "                requestPermissions(arrayOf(perm), 2001)",
-        "            }",
+        "        try {",
+        "            RadioMediaService.initAppContext(applicationContext)",
+        "        } catch (_: Throwable) {",
         "        }",
     ]
 

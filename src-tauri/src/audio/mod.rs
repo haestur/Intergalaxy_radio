@@ -25,9 +25,16 @@ const MAX_NATIVE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ALLOWED_HLS_URLS: usize = 2048;
 
 #[derive(Clone)]
-struct ProxyTarget {
-    url: String,
-    headers: HashMap<String, String>,
+enum ProxyTarget {
+    Remote {
+        url: String,
+        headers: HashMap<String, String>,
+        fallback_mime: String,
+    },
+    Buffered {
+        bytes: Arc<Vec<u8>>,
+        content_type: String,
+    },
 }
 
 struct ProxyState {
@@ -381,10 +388,36 @@ impl HybridAudioSink {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn set_proxy_target(&self, url: String, headers: HashMap<String, String>) -> u64 {
+        self.set_proxy_target_with_mime(url, headers, String::new())
+            .await
+    }
+
+    async fn set_proxy_target_with_mime(
+        &self,
+        url: String,
+        headers: HashMap<String, String>,
+        fallback_mime: String,
+    ) -> u64 {
         self.proxy.allowed_hls_urls.write().await.clear();
         let mut guard = self.proxy.active_target.write().await;
-        *guard = Some(ProxyTarget { url, headers });
+        *guard = Some(ProxyTarget::Remote {
+            url,
+            headers,
+            fallback_mime,
+        });
+        self.proxy.stream_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn set_buffered_target(&self, bytes: Arc<Vec<u8>>, content_type: String) -> u64 {
+        self.proxy.allowed_hls_urls.write().await.clear();
+        let mut guard = self.proxy.active_target.write().await;
+        *guard = Some(ProxyTarget::Buffered {
+            bytes,
+            content_type,
+        });
         self.proxy.stream_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
@@ -589,7 +622,7 @@ impl AudioSink for HybridAudioSink {
             };
             if let Some(bytes) = native_bytes {
                 let volume = self.current_volume();
-                match self.rodio.play_bytes(bytes, volume) {
+                match self.rodio.play_bytes(bytes.clone(), volume) {
                     Ok(()) => {
                         self.clear_proxy_target().await;
                         self.using_native.store(true, Ordering::Relaxed);
@@ -600,7 +633,11 @@ impl AudioSink for HybridAudioSink {
                         if is_hls {
                             return Err(PlayerError::AudioBackend(err));
                         }
-                        debug!("native rodio playback unavailable for stream, using proxy: {err}");
+                        debug!("native rodio playback unavailable, serving buffered proxy: {err}");
+                        self.using_native.store(false, Ordering::Relaxed);
+                        let mime = infer_audio_mime(url, format);
+                        let seq = self.set_buffered_target(Arc::new(bytes), mime).await;
+                        return Ok(Some(self.proxy_url_for(seq, false)));
                     }
                 }
             }
@@ -610,7 +647,10 @@ impl AudioSink for HybridAudioSink {
         {
             let _ = browser_only;
             crate::android_media::stop();
-            let seq = self.set_proxy_target(url.clone(), headers.clone()).await;
+            let mime = infer_audio_mime(url, format);
+            let seq = self
+                .set_proxy_target_with_mime(url.clone(), headers.clone(), mime)
+                .await;
             let proxy_url = self.proxy_url_for(seq, is_hls);
             let vol = self.current_volume();
             if crate::android_media::play_url(&proxy_url, vol) {
@@ -624,7 +664,10 @@ impl AudioSink for HybridAudioSink {
         #[cfg(not(target_os = "android"))]
         {
             self.using_native.store(false, Ordering::Relaxed);
-            let seq = self.set_proxy_target(url.clone(), headers.clone()).await;
+            let mime = infer_audio_mime(url, format);
+            let seq = self
+                .set_proxy_target_with_mime(url.clone(), headers.clone(), mime)
+                .await;
             Ok(Some(self.proxy_url_for(seq, is_hls)))
         }
     }
@@ -1049,10 +1092,21 @@ async fn handle_proxy_connection(
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let resolved = resolve_authorized_url(&proxy, path, query).await;
-    let Some((upstream_url, upstream_headers)) = resolved else {
+    let Some((upstream_url, upstream_headers, fallback_mime, buffered_bytes)) = resolved else {
         write_simple_response(&mut socket, 403, "Forbidden").await?;
         return Ok(());
     };
+
+    if let Some(bytes) = buffered_bytes {
+        return write_buffered_response(
+            &mut socket,
+            &bytes,
+            &fallback_mime,
+            range_header.as_deref(),
+            is_head,
+        )
+        .await;
+    }
 
     let req_headers = build_header_map(&upstream_headers, range_header.as_deref());
     let req = if is_head {
@@ -1070,7 +1124,7 @@ async fn handle_proxy_connection(
     };
 
     let mut range_fallback_used = false;
-    if range_header.as_deref() == Some("bytes=0-")
+    if range_header.as_deref().is_some_and(|r| r.starts_with("bytes=0-"))
         && (upstream_resp.status() == reqwest::StatusCode::FORBIDDEN
             || upstream_resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
     {
@@ -1092,12 +1146,18 @@ async fn handle_proxy_connection(
     if !status.is_success() {
         warn!(status = %status, "audio proxy upstream returned non-success status");
     }
-    let content_type = upstream_resp
+    let raw_content_type = upstream_resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_owned();
+        .unwrap_or("application/octet-stream");
+    let content_type = if raw_content_type.eq_ignore_ascii_case("application/octet-stream")
+        && !fallback_mime.is_empty()
+    {
+        fallback_mime
+    } else {
+        raw_content_type.to_owned()
+    };
     let content_range = upstream_resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
@@ -1189,19 +1249,142 @@ async fn handle_proxy_connection(
     Ok(())
 }
 
+fn infer_audio_mime(url: &str, format: &str) -> String {
+    let fmt = format.to_ascii_lowercase();
+    if fmt == "aac" || fmt == "m4a" || fmt.contains("audio/mp4") {
+        return "audio/mp4".to_owned();
+    }
+    if fmt == "opus" || fmt == "webm" || fmt.contains("audio/webm") {
+        return "audio/webm; codecs=\"opus\"".to_owned();
+    }
+    if fmt == "mp4" || fmt.contains("video/mp4") {
+        return "video/mp4".to_owned();
+    }
+    if fmt == "mp3" || fmt.contains("mpeg") {
+        return "audio/mpeg".to_owned();
+    }
+    if fmt == "ogg" || fmt.contains("ogg") {
+        return "audio/ogg".to_owned();
+    }
+    if fmt == "flac" || fmt.contains("flac") {
+        return "audio/flac".to_owned();
+    }
+    let path_lower = url.split('?').next().unwrap_or_default().to_ascii_lowercase();
+    if path_lower.ends_with(".m4a") {
+        "audio/mp4".to_owned()
+    } else if path_lower.ends_with(".webm") {
+        "audio/webm; codecs=\"opus\"".to_owned()
+    } else if path_lower.ends_with(".mp4") {
+        "video/mp4".to_owned()
+    } else if path_lower.ends_with(".mp3") {
+        "audio/mpeg".to_owned()
+    } else {
+        "application/octet-stream".to_owned()
+    }
+}
+
+async fn write_buffered_response(
+    socket: &mut TcpStream,
+    bytes: &[u8],
+    content_type: &str,
+    range_header: Option<&str>,
+    is_head: bool,
+) -> Result<(), String> {
+    let total = bytes.len();
+    let (status_line, start, end) = if let Some(spec) = range_header
+        .and_then(|h| h.strip_prefix("bytes="))
+        .filter(|_| total > 0)
+    {
+        let (raw_start, raw_end) = spec.split_once('-').unwrap_or((spec, ""));
+        let start = raw_start.trim().parse::<usize>().unwrap_or(0);
+        if start >= total {
+            write_simple_response(socket, 416, "Range Not Satisfiable").await?;
+            return Ok(());
+        }
+        let end = raw_end
+            .trim()
+            .parse::<usize>()
+            .map(|e| e.min(total - 1))
+            .unwrap_or(total - 1);
+        ("HTTP/1.1 206 Partial Content", start, end.max(start))
+    } else {
+        ("HTTP/1.1 200 OK", 0, total.saturating_sub(1))
+    };
+
+    let slice = if total == 0 {
+        &[][..]
+    } else {
+        &bytes[start..=end]
+    };
+    let mut header = format!(
+        "{status_line}\r\n\
+         Content-Type: {content_type}\r\n\
+         Accept-Ranges: bytes\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Content-Length: {}\r\n",
+        slice.len()
+    );
+    if status_line.contains("206") && total > 0 {
+        header.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    header.push_str("Connection: close\r\n\r\n");
+
+    socket
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|e| format!("write header error: {e}"))?;
+    if !is_head && !slice.is_empty() {
+        socket
+            .write_all(slice)
+            .await
+            .map_err(|e| format!("write body error: {e}"))?;
+    }
+    Ok(())
+}
+
+type ResolvedProxyTarget = (
+    String,
+    HashMap<String, String>,
+    String,
+    Option<Arc<Vec<u8>>>,
+);
+
 async fn resolve_authorized_url(
     proxy: &ProxyState,
     path: &str,
     query: &str,
-) -> Option<(String, HashMap<String, String>)> {
+) -> Option<ResolvedProxyTarget> {
     let active = proxy.active_target.read().await.clone()?;
     let stream_prefix = format!("/stream/{}", proxy.token);
     if path == stream_prefix || path.starts_with(&format!("{stream_prefix}/")) {
-        return Some((active.url, active.headers));
+        return match active {
+            ProxyTarget::Remote {
+                url,
+                headers,
+                fallback_mime,
+            } => Some((url, headers, fallback_mime, None)),
+            ProxyTarget::Buffered {
+                bytes,
+                content_type,
+            } => Some((
+                String::new(),
+                HashMap::new(),
+                content_type,
+                Some(bytes),
+            )),
+        };
     }
 
     let hls_prefix = format!("/hls/{}", proxy.token);
     if path == hls_prefix {
+        let ProxyTarget::Remote {
+            headers,
+            fallback_mime,
+            ..
+        } = active
+        else {
+            return None;
+        };
         let encoded = query
             .split('&')
             .filter_map(|pair| pair.split_once('='))
@@ -1210,7 +1393,7 @@ async fn resolve_authorized_url(
         let url_str = String::from_utf8(decoded).ok()?;
         let allowed = proxy.allowed_hls_urls.read().await.contains(&url_str);
         if allowed {
-            return Some((url_str, active.headers));
+            return Some((url_str, headers, fallback_mime, None));
         }
     }
 
@@ -1341,9 +1524,10 @@ mod tests {
             token: "secret123".to_owned(),
             port: 43210,
             http: reqwest::Client::new(),
-            active_target: RwLock::new(Some(ProxyTarget {
+            active_target: RwLock::new(Some(ProxyTarget::Remote {
                 url: "https://cdn.example.com/hls/master.m3u8".to_owned(),
                 headers: HashMap::new(),
+                fallback_mime: String::new(),
             })),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
             stream_seq: AtomicU64::new(0),

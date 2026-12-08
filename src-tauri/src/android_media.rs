@@ -25,6 +25,7 @@ pub fn init_bridge(window: &tauri::WebviewWindow) {
                 warn!("failed to obtain JavaVM for Android media service");
                 return;
             };
+            let _ = env.exception_clear();
             let cls_ref = (|| -> Option<GlobalRef> {
                 let loader = env
                     .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
@@ -43,14 +44,9 @@ pub fn init_bridge(window: &tauri::WebviewWindow) {
                     .l()
                     .ok()?;
                 let cls = JClass::from(loaded);
-                let _ = env.call_static_method(
-                    &cls,
-                    "initAppContext",
-                    "(Landroid/content/Context;)V",
-                    &[JValue::Object(&context)],
-                );
                 env.new_global_ref(cls).ok()
             })();
+            let _ = env.exception_clear();
 
             if let Some(service_class) = cls_ref {
                 let _ = BRIDGE.set(AndroidMediaBridge { vm, service_class });
@@ -66,10 +62,12 @@ fn with_service<R>(
 ) -> Option<R> {
     let bridge = BRIDGE.get()?;
     let mut env = bridge.vm.attach_current_thread().ok()?;
+    let _ = env.exception_clear();
     let local_obj = env.new_local_ref(&bridge.service_class).ok()?;
     let cls = JClass::from(local_obj);
+    let out = f(&mut env, &cls);
     let _ = env.exception_clear();
-    f(&mut env, &cls)
+    out
 }
 
 /// Starts or switches background Android `MediaPlayer` streaming from `url`.

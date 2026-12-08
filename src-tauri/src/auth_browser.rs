@@ -722,6 +722,7 @@ fn fetch_cookies_for_url(window: &tauri::WebviewWindow, url: &Url) -> Vec<(Strin
     let url_str = url.as_str().to_owned();
     let res = window.with_webview(move |webview| {
         webview.jni_handle().exec(move |env, _context, _wv| {
+            let _ = env.exception_clear();
             let cookie_str = (|| -> Option<String> {
                 let cls = env.find_class("android/webkit/CookieManager").ok()?;
                 let mgr = env
@@ -746,6 +747,7 @@ fn fetch_cookies_for_url(window: &tauri::WebviewWindow, url: &Url) -> Vec<(Strin
                 let jstr = jni::objects::JString::from(j_val);
                 env.get_string(&jstr).ok().map(Into::into)
             })();
+            let _ = env.exception_clear();
             let _ = tx.send(cookie_str.unwrap_or_default());
         });
     });

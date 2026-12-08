@@ -307,20 +307,35 @@ impl VkMusicProvider {
         }
 
         if !creds.headers.is_empty() {
-            let web_tok = self.mint_web_token(&creds.headers).await?;
-            creds.access_token = Some(web_tok.access_token.clone());
-            save_credentials(self.secrets.as_ref(), ProviderId::Vk, creds)
-                .await
-                .map_err(|err| ProviderError::InvalidResponse {
-                    provider: ProviderId::Vk,
-                    details: format!("secret save failed: {err}"),
-                })?;
-            return Ok((web_tok.access_token, true));
+            return self.refresh_web_token_into(creds).await;
         }
 
         Err(ProviderError::AuthExpired {
             provider: ProviderId::Vk,
         })
+    }
+
+    async fn refresh_web_token_into(
+        &self,
+        creds: &mut StoredCredentials,
+    ) -> Result<(String, bool), ProviderError> {
+        if creds.headers.is_empty() {
+            return Err(ProviderError::AuthExpired {
+                provider: ProviderId::Vk,
+            });
+        }
+        let web_tok = self.mint_web_token(&creds.headers).await?;
+        creds.access_token = Some(web_tok.access_token.clone());
+        if let Some(uid) = web_tok.user_id {
+            creds.external_user_id = Some(uid.to_string());
+        }
+        save_credentials(self.secrets.as_ref(), ProviderId::Vk, creds)
+            .await
+            .map_err(|err| ProviderError::InvalidResponse {
+                provider: ProviderId::Vk,
+                details: format!("secret save failed: {err}"),
+            })?;
+        Ok((web_tok.access_token, true))
     }
 
     async fn fetch_web_audio_html(
@@ -768,16 +783,12 @@ impl MusicProvider for VkMusicProvider {
                     }
                     Ok(_) => "audio.search returned 0 items".to_owned(),
                     Err(ProviderError::AuthExpired { .. }) if !creds.headers.is_empty() => {
-                        match self.mint_web_token(&creds.headers).await {
-                            Ok(web_tok) => {
-                                creds.access_token = Some(web_tok.access_token.clone());
-                                let _ =
-                                    save_credentials(self.secrets.as_ref(), ProviderId::Vk, &creds)
-                                        .await;
+                        match self.refresh_web_token_into(&mut creds).await {
+                            Ok((fresh_tok, _)) => {
                                 match self
                                     .call_method::<VkAudioList>(
                                         "audio.search",
-                                        &web_tok.access_token,
+                                        &fresh_tok,
                                         true,
                                         &[("q", query), ("count", &count)],
                                     )
@@ -893,24 +904,52 @@ impl MusicProvider for VkMusicProvider {
         let mut resolved_url: Option<String> = None;
 
         if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
-            if let Ok(items) = self
+            let first_res = self
                 .call_method::<Vec<VkAudioItem>>(
                     "audio.getById",
                     &token,
                     is_web,
                     &[("audios", external_id)],
                 )
-                .await
-            {
-                if let Some(url) = items.into_iter().next().and_then(|i| i.url) {
-                    if !url.trim().is_empty() {
-                        resolved_url = Some(url);
+                .await;
+            let retried = match first_res {
+                Ok(items) => Ok(items),
+                Err(ProviderError::AuthExpired { .. }) if !creds.headers.is_empty() => {
+                    match self.refresh_web_token_into(&mut creds).await {
+                        Ok((fresh_tok, _)) => {
+                            self.call_method::<Vec<VkAudioItem>>(
+                                "audio.getById",
+                                &fresh_tok,
+                                true,
+                                &[("audios", external_id)],
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
                     }
                 }
-            } else if creds.headers.is_empty() {
-                return Err(ProviderError::AuthExpired {
-                    provider: ProviderId::Vk,
-                });
+                Err(err) => Err(err),
+            };
+            match retried {
+                Ok(items) => {
+                    if let Some(url) = items.into_iter().next().and_then(|i| i.url) {
+                        if !url.trim().is_empty() {
+                            resolved_url = Some(url);
+                        }
+                    }
+                }
+                Err(_) if creds.headers.is_empty() => {
+                    return Err(ProviderError::AuthExpired {
+                        provider: ProviderId::Vk,
+                    });
+                }
+                Err(err) => {
+                    warn!(
+                        provider = "vk",
+                        error = %err,
+                        "vk audio.getById failed, trying reload_audio"
+                    );
+                }
             }
         } else if creds.headers.is_empty() {
             return Err(ProviderError::AuthExpired {
@@ -973,15 +1012,27 @@ impl MusicProvider for VkMusicProvider {
                 })?;
 
         let method = if liked { "audio.add" } else { "audio.delete" };
-        let _: serde_json::Value = self
-            .call_method(
+        let res = self
+            .call_method::<serde_json::Value>(
                 method,
                 &token,
                 is_web,
                 &[("owner_id", owner_id), ("audio_id", audio_id)],
             )
-            .await?;
-        Ok(())
+            .await;
+        if matches!(res, Err(ProviderError::AuthExpired { .. })) && !creds.headers.is_empty() {
+            let (fresh_tok, _) = self.refresh_web_token_into(&mut creds).await?;
+            let _: serde_json::Value = self
+                .call_method(
+                    method,
+                    &fresh_tok,
+                    true,
+                    &[("owner_id", owner_id), ("audio_id", audio_id)],
+                )
+                .await?;
+            return Ok(());
+        }
+        res.map(|_| ())
     }
 
     async fn set_artist_like(&self, external_id: &str, liked: bool) -> Result<(), ProviderError> {
@@ -992,29 +1043,59 @@ impl MusicProvider for VkMusicProvider {
         } else {
             "audio.unfollowArtist"
         };
-        let _: serde_json::Value = self
-            .call_method(method, &token, is_web, &[("artist_id", external_id)])
-            .await?;
-        Ok(())
+        let res = self
+            .call_method::<serde_json::Value>(method, &token, is_web, &[("artist_id", external_id)])
+            .await;
+        if matches!(res, Err(ProviderError::AuthExpired { .. })) && !creds.headers.is_empty() {
+            let (fresh_tok, _) = self.refresh_web_token_into(&mut creds).await?;
+            let _: serde_json::Value = self
+                .call_method(method, &fresh_tok, true, &[("artist_id", external_id)])
+                .await?;
+            return Ok(());
+        }
+        res.map(|_| ())
     }
 
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
         let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
-        if let Ok((token, is_web)) = self.ensure_api_token(&mut creds).await {
+        if let Ok((mut token, mut is_web)) = self.ensure_api_token(&mut creds).await {
             let mut api_tracks = Vec::new();
             let mut offset = 0usize;
             while offset < 5000 {
                 let offset_str = offset.to_string();
-                let Ok(list) = self
+                let res = self
                     .call_method::<VkAudioList>(
                         "audio.get",
                         &token,
                         is_web,
                         &[("count", "500"), ("offset", &offset_str)],
                     )
-                    .await
-                else {
-                    break;
+                    .await;
+                let list = match res {
+                    Ok(list) => list,
+                    Err(ProviderError::AuthExpired { .. })
+                        if offset == 0 && !creds.headers.is_empty() =>
+                    {
+                        let Ok((fresh_tok, _)) = self.refresh_web_token_into(&mut creds).await
+                        else {
+                            break;
+                        };
+                        token = fresh_tok;
+                        is_web = true;
+                        let Ok(retry_list) = self
+                            .call_method::<VkAudioList>(
+                                "audio.get",
+                                &token,
+                                true,
+                                &[("count", "500"), ("offset", &offset_str)],
+                            )
+                            .await
+                        else {
+                            break;
+                        };
+                        retry_list
+                    }
+                    Err(_) => break,
                 };
                 if list.items.is_empty() {
                     break;
