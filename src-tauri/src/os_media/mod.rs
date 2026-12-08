@@ -24,6 +24,7 @@ mod desktop {
     use std::sync::mpsc::{self as std_mpsc, Sender};
     use std::time::Duration;
 
+    #[cfg(target_os = "windows")]
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use souvlaki::{
         MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition,
@@ -93,7 +94,7 @@ mod desktop {
             });
             let _ = tx.send(StateUpdate {
                 track,
-                status: state.status.clone(),
+                status: state.status,
                 position_ms: state.position_ms,
             });
         }

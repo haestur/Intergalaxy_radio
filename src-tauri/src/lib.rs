@@ -11,7 +11,7 @@ use std::time::Duration;
 use radio_core::crypto::SecretStore;
 use radio_core::db::Database;
 use radio_core::models::PlaybackStatus;
-use radio_core::player::PlayerController;
+use radio_core::player::{AudioSink, PlayerController};
 use radio_core::providers::ProviderRegistry;
 use tauri::Manager;
 use tokio::sync::{mpsc, Mutex};
@@ -143,7 +143,7 @@ async fn run_os_media_loop(app: tauri::AppHandle, mut rx: mpsc::UnboundedReceive
             }
             OsMediaAction::SeekTo(ms) => guard.seek(&*state.audio_sink, ms).await,
             OsMediaAction::Stop => {
-                let _ = radio_core::player::AudioSink::stop(&*state.audio_sink).await;
+                let _ = AudioSink::stop(&*state.audio_sink).await;
                 if matches!(
                     current_status,
                     PlaybackStatus::Playing | PlaybackStatus::Buffering

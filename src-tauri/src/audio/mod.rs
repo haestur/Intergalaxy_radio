@@ -330,15 +330,17 @@ impl HybridAudioSink {
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|err| {
-                PlayerError::Backend(format!("failed to create audio http client: {err}"))
+                PlayerError::AudioBackend(format!("failed to create audio http client: {err}"))
             })?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
-            PlayerError::Backend(format!("failed to bind audio proxy listener: {err}"))
+            PlayerError::AudioBackend(format!("failed to bind audio proxy listener: {err}"))
         })?;
         let port = listener
             .local_addr()
-            .map_err(|err| PlayerError::Backend(format!("failed to read audio proxy addr: {err}")))?
+            .map_err(|err| {
+                PlayerError::AudioBackend(format!("failed to read audio proxy addr: {err}"))
+            })?
             .port();
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
@@ -407,13 +409,11 @@ impl HybridAudioSink {
             .headers(header_map)
             .send()
             .await
-            .map_err(|err| {
-                PlayerError::StreamUnavailable(format!("audio request failed: {err}"))
-            })?;
+            .map_err(|err| PlayerError::AudioBackend(format!("audio request failed: {err}")))?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(PlayerError::StreamUnavailable(format!(
+            return Err(PlayerError::AudioBackend(format!(
                 "upstream audio endpoint returned HTTP {status}"
             )));
         }
@@ -421,15 +421,15 @@ impl HybridAudioSink {
             .content_length()
             .is_some_and(|len| len > MAX_NATIVE_AUDIO_BYTES as u64)
         {
-            return Err(PlayerError::Backend(
+            return Err(PlayerError::AudioBackend(
                 "stream exceeds native in-memory buffer limit".to_owned(),
             ));
         }
         let bytes = resp.bytes().await.map_err(|err| {
-            PlayerError::StreamUnavailable(format!("failed reading audio body: {err}"))
+            PlayerError::AudioBackend(format!("failed reading audio body: {err}"))
         })?;
         if bytes.len() > MAX_NATIVE_AUDIO_BYTES {
-            return Err(PlayerError::Backend(
+            return Err(PlayerError::AudioBackend(
                 "stream exceeds native in-memory buffer limit".to_owned(),
             ));
         }
