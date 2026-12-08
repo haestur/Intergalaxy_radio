@@ -951,9 +951,9 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut s, _)) = upstream.accept().await {
                 let req = read_http_head(&mut s).await.expect("read");
-                let text = String::from_utf8_lossy(&req);
-                assert!(text.contains("Authorization: Bearer secret"));
-                assert!(text.contains("Range: bytes=0-4"));
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                assert!(text.contains("authorization: bearer secret"));
+                assert!(text.contains("range: bytes=0-4"));
                 let resp = "HTTP/1.1 206 Partial Content\r\n\
                      Content-Type: audio/mpeg\r\n\
                      Content-Range: bytes 0-4/10\r\n\
