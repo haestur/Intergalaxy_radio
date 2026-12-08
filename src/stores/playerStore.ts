@@ -22,6 +22,7 @@ const [playbackError, setPlaybackError] = createSignal<string | null>(null);
 
 let audioEl: HTMLAudioElement | null = null;
 let loadedStreamUrl: string | null = null;
+let loadedPlaybackKey: string | null = null;
 let lastProgressSyncMs = 0;
 
 function extractErrorMessage(err: unknown): string {
@@ -87,20 +88,26 @@ function syncAudioElement(next: PlayerStateDto): void {
 
   const streamUrl = next.activeStreamUrl ?? null;
   if (!streamUrl || next.status === "stopped") {
-    if (loadedStreamUrl !== null) {
+    if (loadedStreamUrl !== null || loadedPlaybackKey !== null) {
       el.pause();
       el.removeAttribute("src");
       el.load();
       loadedStreamUrl = null;
+      loadedPlaybackKey = null;
     }
     return;
   }
 
   el.volume = Math.min(1, Math.max(0, next.volume));
+  const playbackKey = `${next.currentTrack?.id ?? ""}|${next.activeProvider ?? ""}|${streamUrl}`;
 
-  if (loadedStreamUrl !== streamUrl) {
+  if (loadedPlaybackKey !== playbackKey || loadedStreamUrl !== streamUrl) {
     loadedStreamUrl = streamUrl;
+    loadedPlaybackKey = playbackKey;
     lastProgressSyncMs = 0;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
     el.src = streamUrl;
     if (next.positionMs > 0) {
       el.currentTime = next.positionMs / 1000;

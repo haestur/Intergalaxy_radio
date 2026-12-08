@@ -314,48 +314,141 @@ impl MusicProvider for YtMusicProvider {
 
     async fn get_stream(&self, external_id: &str) -> Result<StreamPayload, ProviderError> {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Ytmusic).await?;
-        let url = self.innertube_url("youtubei/v1/player")?;
+        let base_player_url = self.innertube_url("youtubei/v1/player")?;
 
-        let contexts: Vec<Value> = if self.api_base == DEFAULT_API_BASE {
+        let attempts = if self.api_base == DEFAULT_API_BASE {
             vec![
-                json!({
-                    "client": {
-                        "clientName": "IOS",
-                        "clientVersion": "19.29.1",
-                        "deviceModel": "iPhone16,2",
-                        "osName": "iOS",
-                        "osVersion": "17.5.1.21F90",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                }),
-                json!({
-                    "client": {
-                        "clientName": "ANDROID_MUSIC",
-                        "clientVersion": "7.29.52",
-                        "androidSdkVersion": 34,
-                        "osName": "Android",
-                        "osVersion": "14",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                }),
-                Self::innertube_context(),
+                YtmPlayerAttempt {
+                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
+                    user_agent: concat!(
+                        "com.google.android.apps.youtube.vr.oculus/1.60.19 ",
+                        "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                    ),
+                    client_name_id: Some("28"),
+                    client_version: Some("1.60.19"),
+                    use_cookie_auth: false,
+                    context: json!({
+                        "client": {
+                            "clientName": "ANDROID_VR",
+                            "clientVersion": "1.60.19",
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "osName": "Android",
+                            "osVersion": "12L",
+                            "androidSdkVersion": 32,
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }),
+                },
+                YtmPlayerAttempt {
+                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
+                    user_agent: concat!(
+                        "com.google.ios.youtube/19.29.1 ",
+                        "(iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"
+                    ),
+                    client_name_id: Some("5"),
+                    client_version: Some("19.29.1"),
+                    use_cookie_auth: false,
+                    context: json!({
+                        "client": {
+                            "clientName": "IOS",
+                            "clientVersion": "19.29.1",
+                            "deviceMake": "Apple",
+                            "deviceModel": "iPhone16,2",
+                            "osName": "iOS",
+                            "osVersion": "17.5.1.21F90",
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }),
+                },
+                YtmPlayerAttempt {
+                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
+                    user_agent: "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+                    client_name_id: Some("3"),
+                    client_version: Some("19.44.38"),
+                    use_cookie_auth: false,
+                    context: json!({
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "19.44.38",
+                            "androidSdkVersion": 34,
+                            "osName": "Android",
+                            "osVersion": "14",
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }),
+                },
+                YtmPlayerAttempt {
+                    url: "https://music.youtube.com/youtubei/v1/player?prettyPrint=false"
+                        .to_owned(),
+                    user_agent: concat!(
+                        "com.google.android.apps.youtube.music/7.29.52 ",
+                        "(Linux; U; Android 14) gzip"
+                    ),
+                    client_name_id: Some("21"),
+                    client_version: Some("7.29.52"),
+                    use_cookie_auth: false,
+                    context: json!({
+                        "client": {
+                            "clientName": "ANDROID_MUSIC",
+                            "clientVersion": "7.29.52",
+                            "androidSdkVersion": 34,
+                            "osName": "Android",
+                            "osVersion": "14",
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    }),
+                },
+                YtmPlayerAttempt {
+                    url: base_player_url.to_string(),
+                    user_agent: BROWSER_UA,
+                    client_name_id: None,
+                    client_version: None,
+                    use_cookie_auth: true,
+                    context: Self::innertube_context(),
+                },
             ]
         } else {
-            vec![Self::innertube_context()]
+            vec![YtmPlayerAttempt {
+                url: base_player_url.to_string(),
+                user_agent: BROWSER_UA,
+                client_name_id: None,
+                client_version: None,
+                use_cookie_auth: true,
+                context: Self::innertube_context(),
+            }]
         };
 
-        for ctx in contexts {
+        for attempt in attempts {
+            let Ok(parsed_url) = reqwest::Url::parse(&attempt.url) else {
+                continue;
+            };
             let body = json!({
-                "context": ctx,
-                "videoId": external_id
+                "context": attempt.context,
+                "videoId": external_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true
             });
-            let Ok(resp) = Self::apply_auth(self.client.post(url.clone()), &creds)?
-                .json(&body)
-                .send()
-                .await
-            else {
+            let req = if attempt.use_cookie_auth {
+                Self::apply_auth(self.client.post(parsed_url), &creds)?
+            } else {
+                let mut builder = self
+                    .client
+                    .post(parsed_url)
+                    .header("User-Agent", attempt.user_agent);
+                if let Some(cid) = attempt.client_name_id {
+                    builder = builder.header("X-YouTube-Client-Name", cid);
+                }
+                if let Some(cver) = attempt.client_version {
+                    builder = builder.header("X-YouTube-Client-Version", cver);
+                }
+                builder
+            };
+            let Ok(resp) = req.json(&body).send().await else {
                 continue;
             };
             let Ok(player) = decode_json::<YtmPlayerResponse>(ProviderId::Ytmusic, resp).await
@@ -367,14 +460,24 @@ impl MusicProvider for YtMusicProvider {
                 continue;
             };
 
-            let selected = streaming
+            let all_formats: Vec<YtmAdaptiveFormat> = streaming
                 .adaptive_formats
                 .into_iter()
+                .chain(streaming.formats)
                 .filter(|f| {
-                    f.url.is_some()
-                        && (f.itag == 251 || f.itag == 140 || f.mime_type.starts_with("audio/"))
+                    f.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                        && (f.itag == 140 || f.itag == 251 || f.mime_type.starts_with("audio/"))
                 })
-                .max_by_key(|f| f.bitrate.unwrap_or(0));
+                .collect();
+
+            let selected = all_formats.into_iter().max_by_key(|f| {
+                let compat_bonus: u32 = if f.itag == 140 || f.mime_type.contains("mp4") {
+                    1_000_000
+                } else {
+                    0
+                };
+                compat_bonus.saturating_add(f.bitrate.unwrap_or(0))
+            });
 
             if let Some(fmt) = selected {
                 if let Some(stream_url) = fmt.url {
@@ -384,7 +487,7 @@ impl MusicProvider for YtMusicProvider {
                         "aac"
                     };
                     let mut headers = HashMap::new();
-                    headers.insert("User-Agent".to_owned(), BROWSER_UA.to_owned());
+                    headers.insert("User-Agent".to_owned(), attempt.user_agent.to_owned());
                     return Ok(StreamPayload::DirectUrl {
                         url: stream_url,
                         format: codec.to_owned(),
@@ -396,7 +499,7 @@ impl MusicProvider for YtMusicProvider {
 
             if let Some(hls_url) = streaming.hls_manifest_url.filter(|u| !u.trim().is_empty()) {
                 let mut headers = HashMap::new();
-                headers.insert("User-Agent".to_owned(), BROWSER_UA.to_owned());
+                headers.insert("User-Agent".to_owned(), attempt.user_agent.to_owned());
                 return Ok(StreamPayload::DirectUrl {
                     url: hls_url,
                     format: "hls".to_owned(),
@@ -832,6 +935,15 @@ struct YtmSimpleArtist {
     thumbnail_url: Option<String>,
 }
 
+struct YtmPlayerAttempt {
+    url: String,
+    user_agent: &'static str,
+    client_name_id: Option<&'static str>,
+    client_version: Option<&'static str>,
+    use_cookie_auth: bool,
+    context: Value,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct YtmPlayerResponse {
@@ -843,6 +955,8 @@ struct YtmPlayerResponse {
 struct YtmStreamingData {
     #[serde(default)]
     adaptive_formats: Vec<YtmAdaptiveFormat>,
+    #[serde(default)]
+    formats: Vec<YtmAdaptiveFormat>,
     hls_manifest_url: Option<String>,
 }
 

@@ -30,7 +30,12 @@ url.workspace = true
 uuid.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+aes = "0.8"
+cbc = "0.1"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 raw-window-handle = "0.6"
 rodio = { version = "0.20", features = ["symphonia-aac", "symphonia-isomp4"] }
 souvlaki = "0.8"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

@@ -1,9 +1,7 @@
 //! Hybrid audio output engine: native Desktop `rodio` decoder + authenticated HTTP proxy.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(not(target_os = "android"))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -38,6 +36,7 @@ struct ProxyState {
     http: reqwest::Client,
     active_target: RwLock<Option<ProxyTarget>>,
     allowed_hls_urls: RwLock<AllowedUrlSet>,
+    stream_seq: AtomicU64,
 }
 
 #[derive(Default)]
@@ -350,6 +349,7 @@ impl HybridAudioSink {
             http,
             active_target: RwLock::new(None),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
+            stream_seq: AtomicU64::new(0),
         });
 
         let proxy_clone = Arc::clone(&proxy);
@@ -375,18 +375,19 @@ impl HybridAudioSink {
         (f64::from_bits(self.volume_bits.load(Ordering::Relaxed)) as f32).clamp(0.0, 1.0)
     }
 
-    fn proxy_url_for(&self, is_hls: bool) -> String {
+    fn proxy_url_for(&self, seq: u64, is_hls: bool) -> String {
         let suffix = if is_hls { "/index.m3u8" } else { "" };
         format!(
-            "http://127.0.0.1:{}/stream/{}{suffix}",
+            "http://127.0.0.1:{}/stream/{}/{seq}{suffix}",
             self.proxy.port, self.proxy.token
         )
     }
 
-    async fn set_proxy_target(&self, url: String, headers: HashMap<String, String>) {
+    async fn set_proxy_target(&self, url: String, headers: HashMap<String, String>) -> u64 {
         self.proxy.allowed_hls_urls.write().await.clear();
         let mut guard = self.proxy.active_target.write().await;
         *guard = Some(ProxyTarget { url, headers });
+        self.proxy.stream_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     async fn clear_proxy_target(&self) {
@@ -428,12 +429,105 @@ impl HybridAudioSink {
         let bytes = resp.bytes().await.map_err(|err| {
             PlayerError::AudioBackend(format!("failed reading audio body: {err}"))
         })?;
+        #[cfg(not(target_os = "android"))]
         if bytes.len() > MAX_NATIVE_AUDIO_BYTES {
             return Err(PlayerError::AudioBackend(
                 "stream exceeds native in-memory buffer limit".to_owned(),
             ));
         }
         Ok(bytes.to_vec())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn fetch_hls_audio_bytes(
+        &self,
+        playlist_url: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<Vec<u8>, PlayerError> {
+        let (media_url, playlist_text) =
+            resolve_hls_media_playlist(&self.proxy.http, playlist_url, headers).await?;
+        let base_url = Url::parse(&media_url).map_err(|err| {
+            PlayerError::AudioBackend(format!("invalid HLS media playlist URL: {err}"))
+        })?;
+
+        let mut media_sequence: u64 = 0;
+        let mut active_key: Option<HlsAesKey> = None;
+        let mut cached_keys: HashMap<String, [u8; 16]> = HashMap::new();
+        let mut out_audio = Vec::with_capacity(1024 * 1024);
+        let mut seg_idx: u64 = 0;
+
+        for raw_line in playlist_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(seq_str) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+                if let Ok(parsed_seq) = seq_str.trim().parse::<u64>() {
+                    media_sequence = parsed_seq;
+                }
+                continue;
+            }
+            if line.starts_with("#EXT-X-KEY:") {
+                active_key = parse_hls_key_tag(line, &base_url)?;
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+
+            let seg_url = base_url.join(line).map_err(|err| {
+                PlayerError::AudioBackend(format!("invalid HLS segment URL: {err}"))
+            })?;
+            let mut seg_bytes =
+                fetch_bytes_checked(&self.proxy.http, seg_url.as_str(), headers, 16 * 1024 * 1024)
+                    .await?;
+
+            if let Some(key_info) = &active_key {
+                let key_bytes = if let Some(cached) = cached_keys.get(&key_info.uri) {
+                    *cached
+                } else {
+                    let raw_key =
+                        fetch_bytes_checked(&self.proxy.http, &key_info.uri, headers, 1024).await?;
+                    if raw_key.len() != 16 {
+                        return Err(PlayerError::AudioBackend(format!(
+                            "unexpected HLS AES-128 key size: {}",
+                            raw_key.len()
+                        )));
+                    }
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&raw_key);
+                    cached_keys.insert(key_info.uri.clone(), arr);
+                    arr
+                };
+                let iv = key_info.iv.unwrap_or_else(|| {
+                    let mut counter = [0u8; 16];
+                    let seq_num = media_sequence.saturating_add(seg_idx);
+                    counter[8..16].copy_from_slice(&seq_num.to_be_bytes());
+                    counter
+                });
+                seg_bytes = decrypt_aes128_cbc(&key_bytes, &iv, seg_bytes)?;
+            }
+
+            let audio_chunk = if seg_bytes.first() == Some(&0x47) {
+                demux_mpeg_ts_audio(&seg_bytes)
+            } else {
+                seg_bytes
+            };
+            if out_audio.len().saturating_add(audio_chunk.len()) > MAX_NATIVE_AUDIO_BYTES {
+                return Err(PlayerError::AudioBackend(
+                    "HLS stream exceeds native in-memory buffer limit".to_owned(),
+                ));
+            }
+            out_audio.extend_from_slice(&audio_chunk);
+            seg_idx = seg_idx.saturating_add(1);
+        }
+
+        if out_audio.is_empty() {
+            return Err(PlayerError::AudioBackend(
+                "HLS playlist yielded zero playable audio frames".to_owned(),
+            ));
+        }
+        Ok(out_audio)
     }
 }
 
@@ -455,21 +549,17 @@ impl AudioSink for HybridAudioSink {
         self.rodio.stop();
 
         let is_hls = is_hls_stream(url, format);
-        let requires_webview_proxy =
-            cfg!(target_os = "android") || is_hls || requires_browser_decoder(url, format);
-
-        if requires_webview_proxy {
-            self.using_native.store(false, Ordering::Relaxed);
-            self.set_proxy_target(url.clone(), headers.clone()).await;
-            return Ok(Some(self.proxy_url_for(is_hls)));
-        }
+        let browser_only = requires_browser_decoder(url, format);
 
         #[cfg(not(target_os = "android"))]
-        if self.rodio.is_available() {
-            let bytes = self.fetch_direct_bytes(url, headers).await?;
+        if !browser_only && self.rodio.is_available() {
+            let bytes = if is_hls {
+                self.fetch_hls_audio_bytes(url, headers).await?
+            } else {
+                self.fetch_direct_bytes(url, headers).await?
+            };
             let volume = self.current_volume();
-            let rodio_res = self.rodio.play_bytes(bytes, volume);
-            match rodio_res {
+            match self.rodio.play_bytes(bytes, volume) {
                 Ok(()) => {
                     self.clear_proxy_target().await;
                     self.using_native.store(true, Ordering::Relaxed);
@@ -481,9 +571,12 @@ impl AudioSink for HybridAudioSink {
             }
         }
 
+        #[cfg(target_os = "android")]
+        let _ = browser_only;
+
         self.using_native.store(false, Ordering::Relaxed);
-        self.set_proxy_target(url.clone(), headers.clone()).await;
-        Ok(Some(self.proxy_url_for(false)))
+        let seq = self.set_proxy_target(url.clone(), headers.clone()).await;
+        Ok(Some(self.proxy_url_for(seq, is_hls)))
     }
 
     async fn pause(&self) -> Result<(), PlayerError> {
@@ -552,6 +645,206 @@ impl AudioSink for HybridAudioSink {
         }
         false
     }
+}
+
+#[cfg(not(target_os = "android"))]
+struct HlsAesKey {
+    uri: String,
+    iv: Option<[u8; 16]>,
+}
+
+#[cfg(not(target_os = "android"))]
+async fn fetch_bytes_checked(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &HashMap<String, String>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PlayerError> {
+    let header_map = build_header_map(headers, None);
+    let resp = http
+        .get(url)
+        .headers(header_map)
+        .send()
+        .await
+        .map_err(|err| PlayerError::AudioBackend(format!("HLS request failed: {err}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(PlayerError::AudioBackend(format!("HLS endpoint returned HTTP {status}")));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|err| PlayerError::AudioBackend(format!("HLS read error: {err}")))?;
+    if bytes.len() > max_bytes {
+        return Err(PlayerError::AudioBackend(
+            "HLS response exceeded size limit".to_owned(),
+        ));
+    }
+    Ok(bytes.to_vec())
+}
+
+#[cfg(not(target_os = "android"))]
+async fn resolve_hls_media_playlist(
+    http: &reqwest::Client,
+    playlist_url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<(String, String), PlayerError> {
+    let mut current_url = playlist_url.to_owned();
+    for _ in 0..3 {
+        let bytes = fetch_bytes_checked(http, &current_url, headers, MAX_PLAYLIST_BYTES).await?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if !text.contains("#EXT-X-STREAM-INF") {
+            return Ok((current_url, text));
+        }
+        let base = Url::parse(&current_url).map_err(|err| {
+            PlayerError::AudioBackend(format!("invalid HLS master playlist URL: {err}"))
+        })?;
+        let mut saw_stream_inf = false;
+        let mut next_variant: Option<String> = None;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("#EXT-X-STREAM-INF") {
+                saw_stream_inf = true;
+                continue;
+            }
+            if saw_stream_inf && !line.is_empty() && !line.starts_with('#') {
+                if let Ok(joined) = base.join(line) {
+                    next_variant = Some(joined.to_string());
+                    break;
+                }
+            }
+        }
+        let Some(next) = next_variant else {
+            return Ok((current_url, text));
+        };
+        current_url = next;
+    }
+    Err(PlayerError::AudioBackend(
+        "HLS master playlist exceeded variant depth".to_owned(),
+    ))
+}
+
+#[cfg(not(target_os = "android"))]
+fn parse_hls_key_tag(line: &str, base_url: &Url) -> Result<Option<HlsAesKey>, PlayerError> {
+    if line.contains("METHOD=NONE") {
+        return Ok(None);
+    }
+    if !line.contains("METHOD=AES-128") {
+        return Err(PlayerError::AudioBackend(
+            "unsupported HLS encryption method".to_owned(),
+        ));
+    }
+    let uri_start = line
+        .find("URI=\"")
+        .ok_or_else(|| PlayerError::AudioBackend("HLS AES-128 key missing URI".to_owned()))?;
+    let after_uri = &line[uri_start + 5..];
+    let uri_end = after_uri
+        .find('"')
+        .ok_or_else(|| PlayerError::AudioBackend("unterminated HLS key URI".to_owned()))?;
+    let abs_uri = base_url
+        .join(&after_uri[..uri_end])
+        .map_err(|err| PlayerError::AudioBackend(format!("invalid HLS key URI: {err}")))?;
+
+    let mut iv = None;
+    if let Some(iv_pos) = line.find("IV=0x").or_else(|| line.find("IV=0X")) {
+        let hex_part = line[iv_pos + 5..]
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        iv = parse_hex_iv(hex_part);
+    }
+    Ok(Some(HlsAesKey {
+        uri: abs_uri.to_string(),
+        iv,
+    }))
+}
+
+#[cfg(not(target_os = "android"))]
+fn parse_hex_iv(hex: &str) -> Option<[u8; 16]> {
+    let clean = hex.trim();
+    if clean.is_empty() || clean.len() > 32 {
+        return None;
+    }
+    let padded = format!("{clean:0>32}");
+    let mut out = [0u8; 16];
+    for (idx, chunk) in padded.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        out[idx] = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(not(target_os = "android"))]
+fn decrypt_aes128_cbc(
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>, PlayerError> {
+    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+
+    if data.is_empty() {
+        return Ok(data);
+    }
+    let len = Aes128CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut data)
+        .map_err(|_| PlayerError::AudioBackend("HLS AES-128 segment decryption failed".to_owned()))?
+        .len();
+    data.truncate(len);
+    Ok(data)
+}
+
+#[cfg(not(target_os = "android"))]
+fn demux_mpeg_ts_audio(ts_data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ts_data.len());
+    let mut audio_pid: Option<u16> = None;
+
+    for pkt in ts_data.chunks_exact(188) {
+        if pkt[0] != 0x47 {
+            continue;
+        }
+        let pid = ((u16::from(pkt[1]) & 0x1F) << 8) | u16::from(pkt[2]);
+        let payload_start = (pkt[1] & 0x40) != 0;
+        let has_adaptation = (pkt[3] & 0x20) != 0;
+        let has_payload = (pkt[3] & 0x10) != 0;
+        if !has_payload {
+            continue;
+        }
+
+        let mut offset = 4usize;
+        if has_adaptation {
+            let adapt_len = usize::from(pkt[4]);
+            offset = offset.saturating_add(1).saturating_add(adapt_len);
+        }
+        if offset >= 188 {
+            continue;
+        }
+        let mut payload = &pkt[offset..];
+
+        if payload_start
+            && payload.len() >= 9
+            && payload[0] == 0x00
+            && payload[1] == 0x00
+            && payload[2] == 0x01
+        {
+            let stream_id = payload[3];
+            if (stream_id & 0xE0) == 0xC0 {
+                audio_pid = Some(pid);
+                let pes_header_len = 9usize.saturating_add(usize::from(payload[8]));
+                if pes_header_len < payload.len() {
+                    payload = &payload[pes_header_len..];
+                    out.extend_from_slice(payload);
+                }
+            }
+            continue;
+        }
+
+        if audio_pid == Some(pid) {
+            out.extend_from_slice(payload);
+        }
+    }
+    out
 }
 
 fn is_hls_stream(url: &str, mime_type: &str) -> bool {
@@ -966,13 +1259,11 @@ mod tests {
         let sink = HybridAudioSink::new().await.expect("sink");
         let mut headers = HashMap::new();
         headers.insert("Authorization".to_owned(), "Bearer secret".to_owned());
-        sink.set_proxy_target(
-            format!("http://127.0.0.1:{upstream_port}/track.mp3"),
-            headers,
-        )
-        .await;
+        let seq = sink
+            .set_proxy_target(format!("http://127.0.0.1:{upstream_port}/track.mp3"), headers)
+            .await;
 
-        let local_url = sink.proxy_url_for(false);
+        let local_url = sink.proxy_url_for(seq, false);
         let client = reqwest::Client::new();
         let forbidden = client
             .get(format!("http://127.0.0.1:{}/stream/wrong", sink.proxy.port))
@@ -989,5 +1280,51 @@ mod tests {
             .expect("req");
         assert_eq!(ok.status().as_u16(), 206);
         assert_eq!(ok.text().await.expect("body"), "hello");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn demuxes_mpeg_ts_audio_stream_to_adts_frames() {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = 0x41;
+        pkt[2] = 0x00;
+        pkt[3] = 0x10;
+        // PES header: 00 00 01 C0 + len(2) + flags(2) + header_len(0)
+        pkt[4] = 0x00;
+        pkt[5] = 0x00;
+        pkt[6] = 0x01;
+        pkt[7] = 0xC0;
+        pkt[8] = 0x00;
+        pkt[9] = 0x00;
+        pkt[10] = 0x80;
+        pkt[11] = 0x00;
+        pkt[12] = 0x00;
+        // Fake ADTS header + payload
+        pkt[13] = 0xFF;
+        pkt[14] = 0xF1;
+        let out = demux_mpeg_ts_audio(&pkt);
+        assert_eq!(&out[..2], &[0xFF, 0xF1]);
+        assert_eq!(out.len(), 188 - 13);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn decrypts_hls_aes128_cbc_segment() {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+        type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        let plain = b"adts-audio-frame";
+        let mut buf = [0u8; 32];
+        buf[..plain.len()].copy_from_slice(plain);
+        let ct_len = Aes128CbcEnc::new(&key.into(), &iv.into())
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len())
+            .expect("encrypt")
+            .len();
+
+        let decrypted = decrypt_aes128_cbc(&key, &iv, buf[..ct_len].to_vec()).expect("decrypt");
+        assert_eq!(decrypted.as_slice(), plain);
     }
 }

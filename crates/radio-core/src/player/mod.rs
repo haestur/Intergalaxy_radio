@@ -330,6 +330,8 @@ impl PlayerController {
         sink: &dyn AudioSink,
         registry: &ProviderRegistry,
     ) -> Result<PlayerStateDto, PlayerError> {
+        let _ = sink.stop().await;
+
         let Some(idx) = self.state.current_index else {
             return Err(PlayerError::InvalidQueue(
                 "no current track index".to_owned(),

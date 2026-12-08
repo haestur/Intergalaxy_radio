@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::Client;
 use serde::Deserialize;
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::crypto::{save_credentials, SecretStore, StoredCredentials};
@@ -39,6 +40,25 @@ const MOBILE_WEB_UA: &str = concat!(
     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 );
 
+#[derive(Debug, Clone, Default)]
+struct VkStreamHint {
+    url: Option<String>,
+    action_hash: Option<String>,
+    url_hash: Option<String>,
+}
+
+impl VkStreamHint {
+    fn reload_id(&self, external_id: &str) -> String {
+        match (&self.action_hash, &self.url_hash) {
+            (Some(a), Some(u)) if !a.is_empty() && !u.is_empty() => {
+                format!("{external_id}_{a}_{u}")
+            }
+            (Some(a), _) if !a.is_empty() => format!("{external_id}_{a}"),
+            _ => external_id.to_owned(),
+        }
+    }
+}
+
 /// Adapter for VK Music API and authenticated VK web sessions.
 pub struct VkMusicProvider {
     client: Client,
@@ -46,6 +66,7 @@ pub struct VkMusicProvider {
     api_base: String,
     web_base: String,
     login_base: String,
+    stream_hints: RwLock<HashMap<String, VkStreamHint>>,
 }
 
 impl VkMusicProvider {
@@ -81,7 +102,31 @@ impl VkMusicProvider {
             api_base: api_base.into(),
             web_base: web_base.into(),
             login_base: login_base.into(),
+            stream_hints: RwLock::new(HashMap::new()),
         })
+    }
+
+    async fn record_hints(&self, text: &str) {
+        let extracted = collect_hints_from_text(text);
+        if extracted.is_empty() {
+            return;
+        }
+        let mut cache = self.stream_hints.write().await;
+        if cache.len() > 8000 {
+            cache.clear();
+        }
+        for (id, hint) in extracted {
+            let entry = cache.entry(id).or_default();
+            if hint.url.is_some() {
+                entry.url = hint.url;
+            }
+            if hint.action_hash.is_some() {
+                entry.action_hash = hint.action_hash;
+            }
+            if hint.url_hash.is_some() {
+                entry.url_hash = hint.url_hash;
+            }
+        }
     }
 
     async fn call_method<T: for<'de> Deserialize<'de>>(
@@ -310,6 +355,7 @@ impl VkMusicProvider {
                 provider: ProviderId::Vk,
                 details: format!("failed to read VK HTML: {err}"),
             })?;
+        self.record_hints(&html).await;
         Ok((html, final_url))
     }
 
@@ -366,6 +412,7 @@ impl VkMusicProvider {
                     notes.push(format!("{origin} HTTP {}", status.as_u16()));
                     continue;
                 }
+                self.record_hints(&body).await;
                 let tracks = parse_al_audio_response(&body, limit, is_liked);
                 if !tracks.is_empty() {
                     return Ok((tracks, String::new()));
@@ -437,10 +484,11 @@ impl VkMusicProvider {
         Ok(tracks)
     }
 
-    async fn reload_al_audio_url(
+    async fn post_reload_audio(
         &self,
         creds: &StoredCredentials,
         external_id: &str,
+        reload_id: &str,
     ) -> Result<Option<String>, ProviderError> {
         let targets: Vec<(&str, &str)> = if self.web_base == DEFAULT_WEB_BASE {
             vec![
@@ -476,7 +524,7 @@ impl VkMusicProvider {
                 }
             }
             let Ok(resp) = req
-                .form(&[("act", "reload_audio"), ("al", "1"), ("ids", external_id)])
+                .form(&[("act", "reload_audio"), ("al", "1"), ("ids", reload_id)])
                 .send()
                 .await
             else {
@@ -490,8 +538,82 @@ impl VkMusicProvider {
                 return Ok(Some(url));
             }
         }
-
         Ok(None)
+    }
+
+    async fn fetch_track_page_hints(
+        &self,
+        creds: &StoredCredentials,
+        external_id: &str,
+    ) -> Option<VkStreamHint> {
+        let urls: Vec<String> = if self.web_base == DEFAULT_WEB_BASE {
+            vec![
+                format!("https://m.vk.com/audio{external_id}"),
+                format!("https://vk.com/audio{external_id}"),
+                format!("https://m.vk.ru/audio{external_id}"),
+            ]
+        } else {
+            vec![format!("{}/audio{external_id}", self.web_base)]
+        };
+
+        for page_url in urls {
+            let Ok(parsed) = reqwest::Url::parse(&page_url) else {
+                continue;
+            };
+            let mut req = self.client.get(parsed).header("User-Agent", MOBILE_WEB_UA);
+            for (k, v) in &creds.headers {
+                req = req.header(k, v);
+            }
+            let Ok(resp) = req.send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let html = resp.text().await.unwrap_or_default();
+            self.record_hints(&html).await;
+            if let Some(hint) = self.stream_hints.read().await.get(external_id).cloned() {
+                if hint.url.is_some() || hint.action_hash.is_some() {
+                    return Some(hint);
+                }
+            }
+        }
+        None
+    }
+
+    async fn reload_al_audio_url(
+        &self,
+        creds: &StoredCredentials,
+        external_id: &str,
+    ) -> Result<Option<String>, ProviderError> {
+        let cached = self.stream_hints.read().await.get(external_id).cloned();
+        let initial_reload_id = cached
+            .as_ref()
+            .map_or_else(|| external_id.to_owned(), |h| h.reload_id(external_id));
+
+        if let Some(url) = self
+            .post_reload_audio(creds, external_id, &initial_reload_id)
+            .await?
+        {
+            return Ok(Some(url));
+        }
+
+        if let Some(hint) = self.fetch_track_page_hints(creds, external_id).await {
+            let hashed_id = hint.reload_id(external_id);
+            if hashed_id != initial_reload_id {
+                if let Some(url) = self
+                    .post_reload_audio(creds, external_id, &hashed_id)
+                    .await?
+                {
+                    return Ok(Some(url));
+                }
+            }
+            if let Some(direct) = hint.url {
+                return Ok(Some(direct));
+            }
+        }
+
+        Ok(cached.and_then(|h| h.url))
     }
 }
 
@@ -805,8 +927,13 @@ impl MusicProvider for VkMusicProvider {
             reason: "audio URL restricted or empty".to_owned(),
         })?;
 
+        let vk_user_id = creds
+            .external_user_id
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
         let stream_url = if raw_url.contains("audio_api_unavailable.mp3") {
-            decode_vk_unmasked_url(&raw_url)?
+            decode_vk_unmasked_url(&raw_url, vk_user_id)?
         } else {
             raw_url
         };
@@ -817,11 +944,20 @@ impl MusicProvider for VkMusicProvider {
             "mp3"
         };
 
+        let mut stream_headers = HashMap::new();
+        stream_headers.insert("User-Agent".to_owned(), BROWSER_UA.to_owned());
+        stream_headers.insert("Referer".to_owned(), "https://vk.com/".to_owned());
+        for (k, v) in &creds.headers {
+            if k.eq_ignore_ascii_case("cookie") {
+                stream_headers.insert("Cookie".to_owned(), v.clone());
+            }
+        }
+
         Ok(StreamPayload::DirectUrl {
             url: stream_url,
             format: format.to_owned(),
             bitrate_kbps: 320,
-            headers: HashMap::new(),
+            headers: stream_headers,
         })
     }
 
@@ -1338,10 +1474,183 @@ fn find_audio_url_in_value(val: &serde_json::Value, target_external_id: &str) ->
     }
 }
 
-fn decode_vk_unmasked_url(raw_url: &str) -> Result<String, ProviderError> {
+fn extract_vk_stream_hint(arr: &[serde_json::Value]) -> Option<(String, VkStreamHint)> {
+    let id = arr.first().and_then(|v| v.as_i64())?;
+    let owner_id = arr.get(1).and_then(|v| v.as_i64())?;
+    if id <= 0 {
+        return None;
+    }
+    let url = arr
+        .get(2)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(str::to_owned);
+    let hashes = arr.get(13).and_then(|v| v.as_str()).unwrap_or_default();
+    let parts: Vec<&str> = hashes.split('/').collect();
+    let action_hash = parts
+        .get(2)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let url_hash = parts
+        .get(5)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if url.is_none() && action_hash.is_none() {
+        return None;
+    }
+    Some((
+        format!("{owner_id}_{id}"),
+        VkStreamHint {
+            url,
+            action_hash,
+            url_hash,
+        },
+    ))
+}
+
+fn collect_hints_from_value(val: &serde_json::Value, out: &mut Vec<(String, VkStreamHint)>) {
+    match val {
+        serde_json::Value::Array(arr) => {
+            if let Some(pair) = extract_vk_stream_hint(arr) {
+                out.push(pair);
+                return;
+            }
+            for item in arr {
+                collect_hints_from_value(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values() {
+                collect_hints_from_value(item, out);
+            }
+        }
+        serde_json::Value::String(s) if s.contains("data-audio") => {
+            out.extend(collect_hints_from_html_attrs(s));
+        }
+        _ => {}
+    }
+}
+
+fn collect_hints_from_html_attrs(html: &str) -> Vec<(String, VkStreamHint)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while out.len() < 4000 {
+        let (raw_attr, next_rest) = match (rest.find("data-audio=\""), rest.find("data-audio='")) {
+            (Some(dq), Some(sq)) if sq < dq => {
+                let after = &rest[sq + "data-audio='".len()..];
+                let Some(end) = after.find('\'') else {
+                    break;
+                };
+                (&after[..end], &after[end + 1..])
+            }
+            (Some(dq), _) => {
+                let after = &rest[dq + "data-audio=\"".len()..];
+                let Some(end) = after.find('"') else {
+                    break;
+                };
+                (&after[..end], &after[end + 1..])
+            }
+            (None, Some(sq)) => {
+                let after = &rest[sq + "data-audio='".len()..];
+                let Some(end) = after.find('\'') else {
+                    break;
+                };
+                (&after[..end], &after[end + 1..])
+            }
+            (None, None) => break,
+        };
+        rest = next_rest;
+        let decoded = decode_html_entities(raw_attr);
+        if let Ok(serde_json::Value::Array(arr)) =
+            serde_json::from_str::<serde_json::Value>(&decoded)
+        {
+            if let Some(pair) = extract_vk_stream_hint(&arr) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+fn collect_hints_from_text(text: &str) -> Vec<(String, VkStreamHint)> {
+    let trimmed = text.trim();
+    let json_candidate = trimmed.strip_prefix("<!--").unwrap_or(trimmed).trim();
+    let mut out = Vec::new();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate) {
+        collect_hints_from_value(&val, &mut out);
+    }
+    out.extend(collect_hints_from_html_attrs(text));
+    out
+}
+
+fn vk_custom_b64_decode(input: &str) -> Option<String> {
     const VK_ALPHA: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0PQRSTUVWXYZO123456789+/=";
     const STD_ALPHA: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 
+    let translated: String = input
+        .chars()
+        .map(|ch| {
+            VK_ALPHA
+                .find(ch)
+                .and_then(|idx| STD_ALPHA.chars().nth(idx))
+                .unwrap_or(ch)
+        })
+        .collect();
+    let pad = (4 - (translated.len() % 4)) % 4;
+    let padded = format!("{translated}{}", "=".repeat(pad));
+    let bytes = STANDARD.decode(&padded).ok()?;
+    Some(bytes.into_iter().map(char::from).collect())
+}
+
+fn vk_shuffle_chars(input: &str, seed: i64) -> String {
+    let mut chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    if len == 0 {
+        return String::new();
+    }
+    let len_i64 = len as i64;
+    let mut indices = vec![0usize; len];
+    let mut e = seed.abs();
+    let mut a = len;
+    while a > 0 {
+        a -= 1;
+        let a_i64 = a as i64;
+        e = ((len_i64 * (a_i64 + 1)) ^ (e + a_i64)) % len_i64;
+        indices[a] = e.unsigned_abs() as usize;
+    }
+    for i in 1..len {
+        let j = indices[len - 1 - i];
+        if j < len {
+            chars.swap(i, j);
+        }
+    }
+    chars.into_iter().collect()
+}
+
+fn vk_rotate_chars(input: &str, shift: i64) -> String {
+    const RING: &str = concat!(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0PQRSTUVWXYZO123456789+/",
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0PQRSTUVWXYZO123456789+/"
+    );
+    let ring: Vec<char> = RING.chars().collect();
+    let shift_norm = shift.rem_euclid(64) as usize;
+    input
+        .chars()
+        .map(|ch| {
+            if let Some(pos) = ring.iter().rposition(|&c| c == ch) {
+                if pos >= shift_norm {
+                    return ring[pos - shift_norm];
+                }
+            }
+            ch
+        })
+        .collect()
+}
+
+fn decode_vk_unmasked_url(raw_url: &str, vk_user_id: i64) -> Result<String, ProviderError> {
     let parsed = reqwest::Url::parse(raw_url).map_err(|_| ProviderError::StreamUnavailable {
         provider: ProviderId::Vk,
         reason: "invalid masked VK audio URL".to_owned(),
@@ -1354,28 +1663,56 @@ fn decode_vk_unmasked_url(raw_url: &str) -> Result<String, ProviderError> {
             provider: ProviderId::Vk,
             reason: "masked VK audio URL without extra parameter".to_owned(),
         })?;
-    let first_part = extra.split('#').next().unwrap_or("");
-    let translated: String = first_part
-        .chars()
-        .map(|ch| {
-            VK_ALPHA
-                .find(ch)
-                .and_then(|idx| STD_ALPHA.chars().nth(idx))
-                .unwrap_or(ch)
-        })
-        .collect();
-    let pad = (4 - (translated.len() % 4)) % 4;
-    let padded = format!("{translated}{}", "=".repeat(pad));
-    let decoded = STANDARD
-        .decode(&padded)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .ok_or_else(|| ProviderError::StreamUnavailable {
+    let (first_part, ops_part) = extra.split_once('#').unwrap_or((&extra, ""));
+    let mut current =
+        vk_custom_b64_decode(first_part).ok_or_else(|| ProviderError::StreamUnavailable {
+            provider: ProviderId::Vk,
+            reason: "failed decoding masked VK audio payload".to_owned(),
+        })?;
+
+    if !ops_part.is_empty() {
+        if let Some(decoded_ops) = vk_custom_b64_decode(ops_part) {
+            for op in decoded_ops.split('\t').rev() {
+                let (cmd, arg) = op.split_once('\x0b').unwrap_or((op, ""));
+                match cmd {
+                    "v" => current = current.chars().rev().collect(),
+                    "r" => {
+                        if let Ok(shift) = arg.parse::<i64>() {
+                            current = vk_rotate_chars(&current, shift);
+                        }
+                    }
+                    "s" => {
+                        if let Ok(seed) = arg.parse::<i64>() {
+                            current = vk_shuffle_chars(&current, seed);
+                        }
+                    }
+                    "i" => {
+                        if let Ok(seed) = arg.parse::<i64>() {
+                            current = vk_shuffle_chars(&current, seed ^ vk_user_id);
+                        }
+                    }
+                    "x" => {
+                        if let Some(key_ch) = arg.bytes().next() {
+                            current = current
+                                .bytes()
+                                .map(|b| char::from(b ^ key_ch))
+                                .collect();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if current.starts_with("http://") || current.starts_with("https://") {
+        Ok(current)
+    } else {
+        Err(ProviderError::StreamUnavailable {
             provider: ProviderId::Vk,
             reason: "VK returned protected stream requiring API token".to_owned(),
-        })?;
-    Ok(decoded)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1425,5 +1762,26 @@ mod tests {
         );
         let url = extract_vk_reload_audio_url(body, "123_456").expect("reload url");
         assert_eq!(url, "https://cdn.example.vk/track.mp3");
+    }
+
+    #[test]
+    fn decodes_vk_unmasked_url_with_reverse_op() {
+        const VK_ALPHA: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0PQRSTUVWXYZO123456789+/=";
+        const STD_ALPHA: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+        let encode_vk = |s: &str| -> String {
+            STANDARD
+                .encode(s.as_bytes())
+                .chars()
+                .map(|c| STD_ALPHA.find(c).and_then(|i| VK_ALPHA.chars().nth(i)).unwrap_or(c))
+                .collect()
+        };
+        let rev_url: String = "https://cdn.example.vk/song.mp3".chars().rev().collect();
+        let masked = format!(
+            "https://vk.com/mp3/audio_api_unavailable.mp3?extra={}#{}",
+            encode_vk(&rev_url),
+            encode_vk("v")
+        );
+        let unmasked = decode_vk_unmasked_url(&masked, 0).expect("unmasked");
+        assert_eq!(unmasked, "https://cdn.example.vk/song.mp3");
     }
 }

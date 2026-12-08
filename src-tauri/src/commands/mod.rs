@@ -441,7 +441,7 @@ pub async fn player_play_queue(
     }
 
     let mut guard = state.player.lock().await;
-    let dto = guard
+    let res = guard
         .play_tracks(
             &*state.audio_sink,
             &state.providers,
@@ -449,8 +449,16 @@ pub async fn player_play_queue(
             start_index,
             preferred_provider,
         )
-        .await?;
+        .await;
     *state.last_prebuffer_track.lock().await = None;
+    let dto = match res {
+        Ok(dto) => dto,
+        Err(err) => {
+            let fallback_state = guard.state();
+            emit_player_state(&app, &state.os_media, &fallback_state);
+            return Err(err.into());
+        }
+    };
     emit_player_state(&app, &state.os_media, &dto);
     Ok(dto)
 }
@@ -472,7 +480,7 @@ pub async fn player_play_tracks(
     }
 
     let mut guard = state.player.lock().await;
-    let dto = guard
+    let res = guard
         .play_tracks(
             &*state.audio_sink,
             &state.providers,
@@ -480,8 +488,16 @@ pub async fn player_play_tracks(
             start_index,
             preferred_provider,
         )
-        .await?;
+        .await;
     *state.last_prebuffer_track.lock().await = None;
+    let dto = match res {
+        Ok(dto) => dto,
+        Err(err) => {
+            let fallback_state = guard.state();
+            emit_player_state(&app, &state.os_media, &fallback_state);
+            return Err(err.into());
+        }
+    };
     emit_player_state(&app, &state.os_media, &dto);
     Ok(dto)
 }
@@ -494,9 +510,17 @@ pub async fn player_select_source(
     provider: ProviderId,
 ) -> Result<PlayerStateDto, AppError> {
     let mut guard = state.player.lock().await;
-    let dto = guard
+    let res = guard
         .select_source(&*state.audio_sink, &state.providers, &track_id, provider)
-        .await?;
+        .await;
+    let dto = match res {
+        Ok(dto) => dto,
+        Err(err) => {
+            let fallback_state = guard.state();
+            emit_player_state(&app, &state.os_media, &fallback_state);
+            return Err(err.into());
+        }
+    };
     emit_player_state(&app, &state.os_media, &dto);
     Ok(dto)
 }
@@ -518,8 +542,16 @@ pub async fn player_next(
     state: tauri::State<'_, AppState>,
 ) -> Result<PlayerStateDto, AppError> {
     let mut guard = state.player.lock().await;
-    let dto = guard.next(&*state.audio_sink, &state.providers).await?;
+    let res = guard.next(&*state.audio_sink, &state.providers).await;
     *state.last_prebuffer_track.lock().await = None;
+    let dto = match res {
+        Ok(dto) => dto,
+        Err(err) => {
+            let fallback_state = guard.state();
+            emit_player_state(&app, &state.os_media, &fallback_state);
+            return Err(err.into());
+        }
+    };
     emit_player_state(&app, &state.os_media, &dto);
     Ok(dto)
 }

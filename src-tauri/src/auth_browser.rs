@@ -1,43 +1,25 @@
 //! Browser-based and OAuth PKCE authentication helpers for desktop and mobile.
 
-use radio_core::models::{AccountDto, ProviderId};
-use serde::Serialize;
-
-#[cfg(desktop)]
 use std::collections::{HashMap, HashSet};
-#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(desktop)]
 use std::sync::Arc;
-#[cfg(desktop)]
 use std::time::Duration;
 
-#[cfg(desktop)]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-#[cfg(desktop)]
 use base64::Engine;
-#[cfg(desktop)]
-use radio_core::models::AuthPayload;
-#[cfg(desktop)]
+use radio_core::models::{AccountDto, AuthPayload, ProviderId};
 use radio_core::providers::connect_provider;
-#[cfg(desktop)]
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-#[cfg(desktop)]
 use tauri::webview::PageLoadEvent;
-#[cfg(desktop)]
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-#[cfg(desktop)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(desktop)]
 use tokio::net::TcpListener;
-#[cfg(desktop)]
 use url::Url;
 
-#[cfg(desktop)]
 use crate::commands::AppState;
 use crate::error::AppError;
 
-#[cfg(desktop)]
 const DEFAULT_YANDEX_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
 
 /// Event payload emitted on `auth://browser-completed` once browser login finishes.
@@ -50,7 +32,6 @@ pub struct BrowserAuthResult {
 }
 
 /// Starts an interactive browser/WebView sign-in flow for the selected provider.
-#[cfg(desktop)]
 pub async fn start_browser_auth(
     app: tauri::AppHandle,
     provider: ProviderId,
@@ -122,14 +103,21 @@ pub async fn start_browser_auth(
     let app_for_poll = app.clone();
     let label_for_poll = window_label.clone();
     let completed_for_poll = Arc::clone(&completed);
-    let dev_jwt_for_poll = clean_dev_jwt.clone();
+    let dev_jwt_for_poll = clean_dev_jwt;
 
-    let title = format!("Вход — {}", provider_title(provider));
+    #[allow(unused_mut)]
+    let mut builder =
+        WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url));
+    #[cfg(desktop)]
+    {
+        let title = format!("Вход — {}", provider_title(provider));
+        builder = builder
+            .title(title)
+            .inner_size(520.0, 720.0)
+            .incognito(true);
+    }
 
-    let auth_win = WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(parsed_url))
-        .title(title)
-        .inner_size(520.0, 720.0)
-        .incognito(true)
+    let auth_win = builder
         .on_navigation(move |url| {
             if provider == ProviderId::Yandex {
                 if let Some(token) = extract_oauth_token_from_url(url) {
@@ -160,10 +148,10 @@ pub async fn start_browser_auth(
             if payload.event() != PageLoadEvent::Finished {
                 return;
             }
-            let url = payload.url();
+            let url = payload.url().clone();
 
             if provider == ProviderId::Yandex {
-                if let Some(token) = extract_oauth_token_from_url(url) {
+                if let Some(token) = extract_oauth_token_from_url(&url) {
                     if !completed_for_load.swap(true, Ordering::SeqCst) {
                         let app_handle = app_for_load.clone();
                         let label = label_for_load.clone();
@@ -186,25 +174,36 @@ pub async fn start_browser_auth(
                 }
             }
 
-            let maybe_payload = extract_cookie_auth_for_provider(
-                &window,
-                url,
-                provider,
-                dev_jwt_for_load.as_deref(),
-            );
+            if completed_for_load.load(Ordering::SeqCst) {
+                return;
+            }
+            let app_handle = app_for_load.clone();
+            let label = label_for_load.clone();
+            let completed_flag = Arc::clone(&completed_for_load);
+            let dev_jwt = dev_jwt_for_load.clone();
+            tauri::async_runtime::spawn(async move {
+                let win_clone = window.clone();
+                let maybe_payload = tokio::task::spawn_blocking(move || {
+                    extract_cookie_auth_for_provider(
+                        &win_clone,
+                        &url,
+                        provider,
+                        dev_jwt.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
 
-            if let Some(auth_payload) = maybe_payload {
-                if !completed_for_load.swap(true, Ordering::SeqCst) {
-                    let app_handle = app_for_load.clone();
-                    let label = label_for_load.clone();
-                    tauri::async_runtime::spawn(async move {
+                if let Some(auth_payload) = maybe_payload {
+                    if !completed_flag.swap(true, Ordering::SeqCst) {
                         if let Some(win) = app_handle.get_webview_window(&label) {
                             let _ = win.close();
                         }
                         complete_auth(&app_handle, provider, auth_payload).await;
-                    });
+                    }
                 }
-            }
+            });
         })
         .build()
         .map_err(|err| {
@@ -247,12 +246,19 @@ pub async fn start_browser_auth(
                 let Ok(current_url) = win.url() else {
                     continue;
                 };
-                let maybe_payload = extract_cookie_auth_for_provider(
-                    &win,
-                    &current_url,
-                    provider,
-                    dev_jwt_for_poll.as_deref(),
-                );
+                let dev_jwt_clone = dev_jwt_for_poll.clone();
+                let win_for_check = win.clone();
+                let maybe_payload = tokio::task::spawn_blocking(move || {
+                    extract_cookie_auth_for_provider(
+                        &win_for_check,
+                        &current_url,
+                        provider,
+                        dev_jwt_clone.as_deref(),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
 
                 if let Some(auth_payload) = maybe_payload {
                     if !completed_for_poll.swap(true, Ordering::SeqCst) {
@@ -268,21 +274,6 @@ pub async fn start_browser_auth(
     Ok(())
 }
 
-#[cfg(not(desktop))]
-pub async fn start_browser_auth(
-    _app: tauri::AppHandle,
-    provider: ProviderId,
-    _client_id: Option<String>,
-    _developer_jwt: Option<String>,
-) -> Result<(), AppError> {
-    Err(AppError::new(
-        "UNSUPPORTED_PLATFORM",
-        "Встроенное окно авторизации доступно на Desktop; на Android используйте ручной ввод токена",
-        Some(provider),
-    ))
-}
-
-#[cfg(desktop)]
 async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Result<(), AppError> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
         AppError::new(
@@ -329,18 +320,24 @@ async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Re
         let _ = existing.close();
     }
 
-    WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(auth_url))
-        .title("Вход — Spotify")
-        .inner_size(520.0, 720.0)
-        .incognito(true)
-        .build()
-        .map_err(|err| {
-            AppError::new(
-                "WINDOW_ERROR",
-                format!("не удалось открыть окно Spotify OAuth: {err}"),
-                Some(ProviderId::Spotify),
-            )
-        })?;
+    #[allow(unused_mut)]
+    let mut builder =
+        WebviewWindowBuilder::new(&app, &window_label, WebviewUrl::External(auth_url));
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .title("Вход — Spotify")
+            .inner_size(520.0, 720.0)
+            .incognito(true);
+    }
+
+    builder.build().map_err(|err| {
+        AppError::new(
+            "WINDOW_ERROR",
+            format!("не удалось открыть окно Spotify OAuth: {err}"),
+            Some(ProviderId::Spotify),
+        )
+    })?;
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -413,7 +410,6 @@ async fn start_spotify_pkce_auth(app: tauri::AppHandle, client_id: String) -> Re
     Ok(())
 }
 
-#[cfg(desktop)]
 async fn complete_auth(app: &tauri::AppHandle, provider: ProviderId, payload: AuthPayload) {
     let state = app.state::<AppState>();
     let outcome = connect_provider(
@@ -440,7 +436,6 @@ async fn complete_auth(app: &tauri::AppHandle, provider: ProviderId, payload: Au
     let _ = app.emit("auth://browser-completed", event_payload);
 }
 
-#[cfg(desktop)]
 fn extract_oauth_token_from_url(url: &Url) -> Option<String> {
     if let Some(frag) = url.fragment() {
         for (k, v) in url::form_urlencoded::parse(frag.as_bytes()) {
@@ -458,19 +453,87 @@ fn extract_oauth_token_from_url(url: &Url) -> Option<String> {
 }
 
 #[cfg(desktop)]
+fn fetch_cookies_for_url(window: &tauri::WebviewWindow, url: &Url) -> Vec<(String, String)> {
+    window
+        .cookies_for_url(url.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.name().to_owned(), c.value().to_owned()))
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+fn fetch_cookies_for_url(window: &tauri::WebviewWindow, url: &Url) -> Vec<(String, String)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let url_str = url.as_str().to_owned();
+    let res = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, _context, _wv| {
+            let cookie_str = (|| -> Option<String> {
+                let cls = env.find_class("android/webkit/CookieManager").ok()?;
+                let mgr = env
+                    .call_static_method(
+                        cls,
+                        "getInstance",
+                        "()Landroid/webkit/CookieManager;",
+                        &[],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                let j_url = env.new_string(&url_str).ok()?;
+                let j_val = env
+                    .call_method(
+                        &mgr,
+                        "getCookie",
+                        "(Ljava/lang/String;)Ljava/lang/String;",
+                        &[jni::objects::JValue::Object(&j_url)],
+                    )
+                    .ok()?
+                    .l()
+                    .ok()?;
+                if j_val.is_null() {
+                    return None;
+                }
+                let jstr = jni::objects::JString::from(j_val);
+                env.get_string(&jstr).ok().map(Into::into)
+            })();
+            let _ = tx.send(cookie_str.unwrap_or_default());
+        });
+    });
+    if res.is_err() {
+        return Vec::new();
+    }
+    let raw = rx.recv_timeout(Duration::from_millis(800)).unwrap_or_default();
+    raw.split(';')
+        .filter_map(|part| {
+            let (name, val) = part.trim().split_once('=')?;
+            let clean_name = name.trim();
+            let clean_val = val.trim();
+            if clean_name.is_empty() || clean_val.is_empty() {
+                None
+            } else {
+                Some((clean_name.to_owned(), clean_val.to_owned()))
+            }
+        })
+        .collect()
+}
+
+#[cfg(all(not(desktop), not(target_os = "android")))]
+fn fetch_cookies_for_url(_window: &tauri::WebviewWindow, _url: &Url) -> Vec<(String, String)> {
+    Vec::new()
+}
+
 fn extract_cookie_token(
     window: &tauri::WebviewWindow,
     url: &Url,
     cookie_name: &str,
 ) -> Option<String> {
-    let cookies = window.cookies_for_url(url.clone()).ok()?;
-    cookies
+    fetch_cookies_for_url(window, url)
         .into_iter()
-        .find(|c| c.name() == cookie_name && !c.value().trim().is_empty())
-        .map(|c| c.value().to_owned())
+        .find(|(name, val)| name == cookie_name && !val.trim().is_empty())
+        .map(|(_, val)| val)
 }
 
-#[cfg(desktop)]
 fn extract_cookie_auth_for_provider(
     window: &tauri::WebviewWindow,
     url: &Url,
@@ -527,7 +590,6 @@ fn extract_cookie_auth_for_provider(
     }
 }
 
-#[cfg(desktop)]
 fn build_cookie_header(pairs: impl IntoIterator<Item = (String, String)>) -> Option<String> {
     let cookie_header = pairs
         .into_iter()
@@ -550,25 +612,31 @@ fn build_cookie_header(pairs: impl IntoIterator<Item = (String, String)>) -> Opt
     }
 }
 
-#[cfg(desktop)]
 fn extract_ytmusic_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload> {
-    let ytm_url = Url::parse("https://music.youtube.com").ok()?;
-    let cookies = window.cookies_for_url(ytm_url).ok()?;
-    let has_sapisid = cookies.iter().any(|c| {
-        (c.name() == "SAPISID" || c.name() == "__Secure-3PAPISID") && !c.value().trim().is_empty()
+    let mut seen = HashSet::new();
+    let mut cookies = Vec::new();
+    for base in ["https://music.youtube.com", "https://www.youtube.com"] {
+        let Ok(ytm_url) = Url::parse(base) else {
+            continue;
+        };
+        for (name, value) in fetch_cookies_for_url(window, &ytm_url) {
+            if seen.insert(name.clone()) {
+                cookies.push((name, value));
+            }
+        }
+    }
+
+    let has_sapisid = cookies.iter().any(|(name, value)| {
+        (name == "SAPISID" || name == "__Secure-3PAPISID") && !value.trim().is_empty()
     });
-    let has_sid = cookies.iter().any(|c| {
-        (c.name() == "SID" || c.name() == "__Secure-3PSID") && !c.value().trim().is_empty()
+    let has_sid = cookies.iter().any(|(name, value)| {
+        (name == "SID" || name == "__Secure-3PSID") && !value.trim().is_empty()
     });
     if !has_sapisid || !has_sid {
         return None;
     }
 
-    let cookie_header = build_cookie_header(
-        cookies
-            .into_iter()
-            .map(|c| (c.name().to_owned(), c.value().to_owned())),
-    )?;
+    let cookie_header = build_cookie_header(cookies)?;
     let headers = HashMap::from([
         ("Cookie".to_owned(), cookie_header),
         ("X-Goog-AuthUser".to_owned(), "0".to_owned()),
@@ -577,7 +645,6 @@ fn extract_ytmusic_headers(window: &tauri::WebviewWindow) -> Option<AuthPayload>
     Some(AuthPayload::SessionHeaders { headers })
 }
 
-#[cfg(desktop)]
 fn extract_vk_headers(window: &tauri::WebviewWindow, current_url: &Url) -> Option<AuthPayload> {
     let mut has_main_session = false;
     for base in [
@@ -590,11 +657,9 @@ fn extract_vk_headers(window: &tauri::WebviewWindow, current_url: &Url) -> Optio
         let Ok(vk_url) = Url::parse(base) else {
             continue;
         };
-        let Ok(cookies) = window.cookies_for_url(vk_url) else {
-            continue;
-        };
-        if cookies.iter().any(|c| {
-            (c.name() == "remixsid" || c.name() == "remixdsid") && !c.value().trim().is_empty()
+        let cookies = fetch_cookies_for_url(window, &vk_url);
+        if cookies.iter().any(|(name, val)| {
+            (name == "remixsid" || name == "remixdsid") && !val.trim().is_empty()
         }) {
             has_main_session = true;
             break;
@@ -637,13 +702,9 @@ fn extract_vk_headers(window: &tauri::WebviewWindow, current_url: &Url) -> Optio
         let Ok(vk_url) = Url::parse(base) else {
             continue;
         };
-        let Ok(cookies) = window.cookies_for_url(vk_url) else {
-            continue;
-        };
-        for c in cookies {
-            let name = c.name().to_owned();
+        for (name, val) in fetch_cookies_for_url(window, &vk_url) {
             if seen_names.insert(name.clone()) {
-                pairs.push((name, c.value().to_owned()));
+                pairs.push((name, val));
             }
         }
     }
@@ -654,7 +715,6 @@ fn extract_vk_headers(window: &tauri::WebviewWindow, current_url: &Url) -> Optio
     })
 }
 
-#[cfg(desktop)]
 fn sanitize_header_value(raw: &str) -> String {
     raw.chars()
         .filter(|&c| !c.is_control() && c != '\r' && c != '\n')
@@ -663,7 +723,6 @@ fn sanitize_header_value(raw: &str) -> String {
         .to_owned()
 }
 
-#[cfg(desktop)]
 fn generate_random_urlsafe(byte_len: usize) -> Result<String, String> {
     let mut bytes = vec![0u8; byte_len];
     getrandom::getrandom(&mut bytes).map_err(|err| format!("RNG error: {err}"))?;
