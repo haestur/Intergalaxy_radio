@@ -98,7 +98,10 @@ impl YtMusicProvider {
         external_id: &str,
         creds: &StoredCredentials,
     ) -> Option<YtmPlayerResponse> {
-        for base in ["https://music.youtube.com/watch", "https://www.youtube.com/watch"] {
+        for base in [
+            "https://music.youtube.com/watch",
+            "https://www.youtube.com/watch",
+        ] {
             let Ok(mut url) = reqwest::Url::parse(base) else {
                 continue;
             };
@@ -1042,10 +1045,7 @@ struct YtmPlayerResponse {
     playability_status: Option<YtmPlayabilityStatus>,
 }
 
-fn select_stream_from_player(
-    player: YtmPlayerResponse,
-    user_agent: &str,
-) -> Option<StreamPayload> {
+fn select_stream_from_player(player: YtmPlayerResponse, user_agent: &str) -> Option<StreamPayload> {
     let streaming = player.streaming_data?;
     let selected = streaming
         .adaptive_formats
@@ -1059,8 +1059,7 @@ fn select_stream_from_player(
                     || f.mime_type.starts_with("audio/"))
         })
         .max_by_key(|f| {
-            let is_audio =
-                f.mime_type.starts_with("audio/") || f.itag == 140 || f.itag == 251;
+            let is_audio = f.mime_type.starts_with("audio/") || f.itag == 140 || f.itag == 251;
             let audio_priority: u8 = u8::from(is_audio);
             (audio_priority, f.bitrate.unwrap_or(0))
         });

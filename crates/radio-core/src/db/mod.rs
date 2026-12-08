@@ -2020,9 +2020,7 @@ mod tests {
             Some(ProviderId::Yandex)
         );
 
-        db.set_preferred_provider(None)
-            .await
-            .expect("clear pref");
+        db.set_preferred_provider(None).await.expect("clear pref");
         assert_eq!(
             db.get_preferred_provider().await.expect("get cleared pref"),
             None

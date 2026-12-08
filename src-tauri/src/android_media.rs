@@ -94,7 +94,8 @@ pub fn play_url(url: &str, volume: f32) -> bool {
 /// Pauses active Android background playback.
 pub fn pause() {
     let _ = with_service(|env, cls| {
-        env.call_static_method(cls, "pausePlayback", "()V", &[]).ok()?;
+        env.call_static_method(cls, "pausePlayback", "()V", &[])
+            .ok()?;
         Some(())
     });
 }
@@ -102,7 +103,8 @@ pub fn pause() {
 /// Resumes paused Android background playback.
 pub fn resume() {
     let _ = with_service(|env, cls| {
-        env.call_static_method(cls, "resumePlayback", "()V", &[]).ok()?;
+        env.call_static_method(cls, "resumePlayback", "()V", &[])
+            .ok()?;
         Some(())
     });
 }
@@ -129,7 +131,8 @@ pub fn set_volume(volume: f32) {
 /// Stops active Android background playback.
 pub fn stop() {
     let _ = with_service(|env, cls| {
-        env.call_static_method(cls, "stopPlayback", "()V", &[]).ok()?;
+        env.call_static_method(cls, "stopPlayback", "()V", &[])
+            .ok()?;
         Some(())
     });
 }
