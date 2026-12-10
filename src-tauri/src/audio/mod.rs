@@ -44,6 +44,7 @@ struct ProxyState {
     active_target: RwLock<Option<ProxyTarget>>,
     allowed_hls_urls: RwLock<AllowedUrlSet>,
     stream_seq: AtomicU64,
+    last_diagnostic: RwLock<Option<String>>,
 }
 
 #[derive(Default)]
@@ -357,6 +358,7 @@ impl HybridAudioSink {
             active_target: RwLock::new(None),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
             stream_seq: AtomicU64::new(0),
+            last_diagnostic: RwLock::new(None),
         });
 
         let proxy_clone = Arc::clone(&proxy);
@@ -374,6 +376,15 @@ impl HybridAudioSink {
             #[cfg(not(target_os = "android"))]
             rodio,
         })
+    }
+
+    /// Returns the most recent non-secret audio sink/proxy diagnostic line, if any.
+    pub async fn last_diagnostic(&self) -> Option<String> {
+        self.proxy.last_diagnostic.read().await.clone()
+    }
+
+    async fn record_diagnostic(&self, note: String) {
+        *self.proxy.last_diagnostic.write().await = Some(note);
     }
 
     fn current_volume(&self) -> f32 {
@@ -433,6 +444,24 @@ impl HybridAudioSink {
         url: &str,
         headers: &HashMap<String, String>,
     ) -> Result<Vec<u8>, PlayerError> {
+        let clen_opt = if url.contains("googlevideo.com/videoplayback") {
+            parse_query_clen(url)
+        } else {
+            None
+        };
+        if let Some(clen) = clen_opt {
+            if clen > MAX_NATIVE_AUDIO_BYTES as u64 {
+                return Err(PlayerError::AudioBackend(
+                    "stream exceeds native in-memory buffer limit".to_owned(),
+                ));
+            }
+            if clen > 0 {
+                if let Ok(chunked) = self.fetch_googlevideo_chunked(url, headers, clen).await {
+                    return Ok(chunked);
+                }
+            }
+        }
+
         let header_map = build_header_map(headers, None);
         let resp = self
             .proxy
@@ -467,6 +496,57 @@ impl HybridAudioSink {
             ));
         }
         Ok(bytes.to_vec())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn fetch_googlevideo_chunked(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        clen: u64,
+    ) -> Result<Vec<u8>, PlayerError> {
+        const CHUNK_SIZE: u64 = 512 * 1024;
+        let total_usize = usize::try_from(clen)
+            .map_err(|_| PlayerError::AudioBackend("stream length overflow".to_owned()))?;
+        let mut out = Vec::with_capacity(total_usize);
+        let mut offset: u64 = 0;
+
+        while offset < clen {
+            let end = offset.saturating_add(CHUNK_SIZE).saturating_sub(1).min(clen - 1);
+            let chunk_url = build_googlevideo_range_url(url, offset, end)
+                .map_err(|e| PlayerError::AudioBackend(format!("invalid googlevideo url: {e}")))?;
+            let header_map = build_header_map(headers, None);
+            let resp = self
+                .proxy
+                .http
+                .get(chunk_url)
+                .headers(header_map)
+                .send()
+                .await
+                .map_err(|e| PlayerError::AudioBackend(format!("chunk request failed: {e}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(PlayerError::AudioBackend(format!(
+                    "chunk endpoint returned HTTP {status}"
+                )));
+            }
+            let part = resp
+                .bytes()
+                .await
+                .map_err(|e| PlayerError::AudioBackend(format!("chunk read failed: {e}")))?;
+            if part.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&part);
+            offset = offset.saturating_add(part.len() as u64);
+        }
+
+        if out.is_empty() {
+            return Err(PlayerError::AudioBackend(
+                "googlevideo chunked fetch returned 0 bytes".to_owned(),
+            ));
+        }
+        Ok(out)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -602,6 +682,8 @@ impl AudioSink for HybridAudioSink {
 
         let is_hls = is_hls_stream(url, format);
         let browser_only = requires_browser_decoder(url, format);
+        let host = short_host(url);
+        let mut prebuffer_err: Option<String> = None;
 
         #[cfg(not(target_os = "android"))]
         if !browser_only && self.rodio.is_available() {
@@ -613,9 +695,12 @@ impl AudioSink for HybridAudioSink {
                     Err(err) => {
                         let msg = err.to_string();
                         if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                            self.record_diagnostic(format!("fmt={format} host={host} {msg}"))
+                                .await;
                             return Err(err);
                         }
                         debug!("native prebuffer skipped, streaming via proxy: {msg}");
+                        prebuffer_err = Some(msg);
                         None
                     }
                 }
@@ -626,17 +711,28 @@ impl AudioSink for HybridAudioSink {
                     Ok(()) => {
                         self.clear_proxy_target().await;
                         self.using_native.store(true, Ordering::Relaxed);
+                        self.record_diagnostic(format!("mode=rodio fmt={format} host={host}"))
+                            .await;
                         return Ok(None);
                     }
                     Err(err) => {
                         #[cfg(not(target_os = "macos"))]
                         if is_hls {
+                            self.record_diagnostic(format!("mode=hls-rodio fmt={format} {err}"))
+                                .await;
                             return Err(PlayerError::AudioBackend(err));
                         }
                         debug!("native rodio playback unavailable, serving buffered proxy: {err}");
                         self.using_native.store(false, Ordering::Relaxed);
                         let mime = infer_audio_mime(url, format);
-                        let seq = self.set_buffered_target(Arc::new(bytes), mime).await;
+                        let len = bytes.len();
+                        let seq = self
+                            .set_buffered_target(Arc::new(bytes), mime.clone())
+                            .await;
+                        self.record_diagnostic(format!(
+                            "mode=buffered fmt={format} mime={mime} bytes={len} host={host}"
+                        ))
+                        .await;
                         return Ok(Some(self.proxy_url_for(seq, false)));
                     }
                 }
@@ -645,14 +741,18 @@ impl AudioSink for HybridAudioSink {
 
         #[cfg(target_os = "android")]
         {
-            let _ = browser_only;
+            let _ = (browser_only, &prebuffer_err);
             crate::android_media::stop();
             let mime = infer_audio_mime(url, format);
             let seq = self
-                .set_proxy_target_with_mime(url.clone(), headers.clone(), mime)
+                .set_proxy_target_with_mime(url.clone(), headers.clone(), mime.clone())
                 .await;
             let proxy_url = self.proxy_url_for(seq, is_hls);
             let vol = self.current_volume();
+            self.record_diagnostic(format!(
+                "mode=android fmt={format} mime={mime} host={host}"
+            ))
+            .await;
             if crate::android_media::play_url(&proxy_url, vol) {
                 self.using_native.store(true, Ordering::Relaxed);
                 return Ok(None);
@@ -666,8 +766,15 @@ impl AudioSink for HybridAudioSink {
             self.using_native.store(false, Ordering::Relaxed);
             let mime = infer_audio_mime(url, format);
             let seq = self
-                .set_proxy_target_with_mime(url.clone(), headers.clone(), mime)
+                .set_proxy_target_with_mime(url.clone(), headers.clone(), mime.clone())
                 .await;
+            let note = match prebuffer_err {
+                Some(reason) => {
+                    format!("mode=remote fmt={format} mime={mime} host={host} pre={reason}")
+                }
+                None => format!("mode=remote fmt={format} mime={mime} host={host}"),
+            };
+            self.record_diagnostic(note).await;
             Ok(Some(self.proxy_url_for(seq, is_hls)))
         }
     }
@@ -1124,9 +1231,43 @@ async fn handle_proxy_connection(
     };
 
     let mut range_fallback_used = false;
-    if range_header
-        .as_deref()
-        .is_some_and(|r| r.starts_with("bytes=0-"))
+    let mut synthetic_range: Option<(u64, u64, Option<u64>)> = None;
+
+    let can_qrange = !upstream_resp.status().is_success()
+        && upstream_url.contains("googlevideo.com/videoplayback");
+    let qrange_bounds = if can_qrange {
+        range_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("bytes="))
+            .and_then(parse_byte_range_start_end)
+    } else {
+        None
+    };
+    if let Some((start, end_opt)) = qrange_bounds {
+        let total_clen = parse_query_clen(&upstream_url);
+        let chunk_end = end_opt
+            .unwrap_or_else(|| start.saturating_add(1024 * 1024 - 1))
+            .min(total_clen.map_or(u64::MAX, |c| c.saturating_sub(1)));
+        if let Ok(q_url) = build_googlevideo_range_url(&upstream_url, start, chunk_end) {
+            let plain_headers = build_header_map(&upstream_headers, None);
+            let retry_req = if is_head {
+                proxy.http.head(q_url)
+            } else {
+                proxy.http.get(q_url)
+            };
+            if let Ok(retry_resp) = retry_req.headers(plain_headers).send().await {
+                if retry_resp.status().is_success() {
+                    upstream_resp = retry_resp;
+                    synthetic_range = Some((start, chunk_end, total_clen));
+                }
+            }
+        }
+    }
+
+    if synthetic_range.is_none()
+        && range_header
+            .as_deref()
+            .is_some_and(|r| r.starts_with("bytes=0-"))
         && (upstream_resp.status() == reqwest::StatusCode::FORBIDDEN
             || upstream_resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
     {
@@ -1144,8 +1285,14 @@ async fn handle_proxy_connection(
         }
     }
 
-    let status = upstream_resp.status();
+    let mut status = upstream_resp.status();
     if !status.is_success() {
+        let host = short_host(&upstream_url);
+        *proxy.last_diagnostic.write().await = Some(format!(
+            "proxy HTTP {} host={host} range={}",
+            status.as_u16(),
+            range_header.as_deref().unwrap_or("none")
+        ));
         warn!(status = %status, "audio proxy upstream returned non-success status");
     }
     let raw_content_type = upstream_resp
@@ -1160,11 +1307,20 @@ async fn handle_proxy_connection(
     } else {
         raw_content_type.to_owned()
     };
-    let content_range = upstream_resp
+    let mut content_range = upstream_resp
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    if let Some((start, end, total_opt)) = synthetic_range {
+        if status == reqwest::StatusCode::OK {
+            status = reqwest::StatusCode::PARTIAL_CONTENT;
+        }
+        if content_range.is_none() {
+            let total_str = total_opt.map_or_else(|| "*".to_owned(), |t| t.to_string());
+            content_range = Some(format!("bytes {start}-{end}/{total_str}"));
+        }
+    }
     let accept_ranges = if range_fallback_used {
         "none".to_owned()
     } else {
@@ -1238,17 +1394,62 @@ async fn handle_proxy_connection(
         return Ok(());
     }
 
-    while let Some(chunk) = upstream_resp
-        .chunk()
-        .await
-        .map_err(|e| format!("upstream stream error: {e}"))?
-    {
+    while let Some(chunk) = match upstream_resp.chunk().await {
+        Ok(c) => c,
+        Err(e) => {
+            *proxy.last_diagnostic.write().await = Some(format!("upstream stream err: {e}"));
+            return Err(format!("upstream stream error: {e}"));
+        }
+    } {
         socket
             .write_all(&chunk)
             .await
             .map_err(|e| format!("client write error: {e}"))?;
     }
     Ok(())
+}
+
+fn short_host(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn parse_query_clen(url: &str) -> Option<u64> {
+    Url::parse(url).ok().and_then(|u| {
+        u.query_pairs()
+            .find_map(|(k, v)| (k == "clen").then(|| v.parse::<u64>().ok()).flatten())
+    })
+}
+
+fn parse_byte_range_start_end(spec: &str) -> Option<(u64, Option<u64>)> {
+    let (raw_start, raw_end) = spec.split_once('-')?;
+    let start = raw_start.trim().parse::<u64>().ok()?;
+    let end = if raw_end.trim().is_empty() {
+        None
+    } else {
+        raw_end.trim().parse::<u64>().ok()
+    };
+    Some((start, end))
+}
+
+fn build_googlevideo_range_url(url: &str, start: u64, end: u64) -> Result<Url, String> {
+    let mut parsed = Url::parse(url).map_err(|e| e.to_string())?;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "range")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("range", &format!("{start}-{end}"));
+    }
+    Ok(parsed)
 }
 
 fn infer_audio_mime(url: &str, format: &str) -> String {
@@ -1302,17 +1503,24 @@ async fn write_buffered_response(
         .filter(|_| total > 0)
     {
         let (raw_start, raw_end) = spec.split_once('-').unwrap_or((spec, ""));
-        let start = raw_start.trim().parse::<usize>().unwrap_or(0);
-        if start >= total {
-            write_simple_response(socket, 416, "Range Not Satisfiable").await?;
-            return Ok(());
-        }
-        let end = raw_end
-            .trim()
-            .parse::<usize>()
-            .map(|e| e.min(total - 1))
-            .unwrap_or(total - 1);
-        ("HTTP/1.1 206 Partial Content", start, end.max(start))
+        let (start, end) = if raw_start.trim().is_empty() {
+            let suffix = raw_end.trim().parse::<usize>().unwrap_or(0);
+            let s = total.saturating_sub(suffix);
+            (s, total - 1)
+        } else {
+            let s = raw_start.trim().parse::<usize>().unwrap_or(0);
+            if s >= total {
+                write_simple_response(socket, 416, "Range Not Satisfiable").await?;
+                return Ok(());
+            }
+            let e = raw_end
+                .trim()
+                .parse::<usize>()
+                .map(|val| val.min(total - 1))
+                .unwrap_or(total - 1);
+            (s, e.max(s))
+        };
+        ("HTTP/1.1 206 Partial Content", start, end)
     } else {
         ("HTTP/1.1 200 OK", 0, total.saturating_sub(1))
     };
@@ -1532,6 +1740,7 @@ mod tests {
             })),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
             stream_seq: AtomicU64::new(0),
+            last_diagnostic: RwLock::new(None),
         };
         let manifest = concat!(
             "#EXTM3U\n",

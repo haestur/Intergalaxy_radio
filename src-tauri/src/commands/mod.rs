@@ -666,3 +666,10 @@ pub async fn player_report_progress(
     state.os_media.sync_state(&dto);
     Ok(dto)
 }
+
+#[tauri::command]
+pub async fn player_get_audio_diagnostic(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, AppError> {
+    Ok(state.audio_sink.last_diagnostic().await)
+}

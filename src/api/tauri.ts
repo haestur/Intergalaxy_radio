@@ -290,6 +290,11 @@ export const tauriApi = {
     return invoke<PlayerStateDto>("player_set_volume", { volume });
   },
 
+  async getAudioDiagnostic(): Promise<string | null> {
+    if (!hasTauriRuntime()) return null;
+    return invoke<string | null>("player_get_audio_diagnostic");
+  },
+
   async onPlayerStateChanged(
     handler: (payload: PlayerStateDto) => void,
   ): Promise<UnlistenFn> {

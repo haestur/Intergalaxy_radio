@@ -74,10 +74,20 @@ function getAudioElement(): HTMLAudioElement | null {
   });
 
   el.addEventListener("error", () => {
-    if (!loadedStreamUrl) return;
+    const failedUrl = loadedStreamUrl;
+    if (!failedUrl) return;
     const code = el.error?.code;
     const suffix = code ? ` (код ${code})` : "";
-    setPlaybackError(`Ошибка воспроизведения аудиопотока${suffix}`);
+    const baseMsg = `Ошибка воспроизведения аудиопотока${suffix}`;
+    setPlaybackError(baseMsg);
+    void tauriApi
+      .getAudioDiagnostic()
+      .then((diag) => {
+        if (diag && loadedStreamUrl === failedUrl) {
+          setPlaybackError(`${baseMsg} [${diag}]`);
+        }
+      })
+      .catch(() => {});
   });
 
   audioEl = el;

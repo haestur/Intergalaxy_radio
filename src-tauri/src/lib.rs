@@ -119,6 +119,7 @@ pub fn run() {
             commands::player_seek,
             commands::player_set_volume,
             commands::player_report_progress,
+            commands::player_get_audio_diagnostic,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
