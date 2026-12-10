@@ -1264,12 +1264,12 @@ struct YtmPlayerResponse {
 }
 
 fn is_playable_aac_format(f: &YtmAdaptiveFormat) -> bool {
-    matches!(f.itag, 139 | 140 | 141)
+    matches!(f.itag, 139..=141)
         || (f.mime_type.starts_with("audio/mp4") && f.mime_type.contains("mp4a"))
 }
 
 fn is_playable_opus_format(f: &YtmAdaptiveFormat) -> bool {
-    matches!(f.itag, 249 | 250 | 251)
+    matches!(f.itag, 249..=251)
         || (f.mime_type.starts_with("audio/webm") && f.mime_type.contains("opus"))
 }
 
