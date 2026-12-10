@@ -1124,7 +1124,9 @@ async fn handle_proxy_connection(
     };
 
     let mut range_fallback_used = false;
-    if range_header.as_deref().is_some_and(|r| r.starts_with("bytes=0-"))
+    if range_header
+        .as_deref()
+        .is_some_and(|r| r.starts_with("bytes=0-"))
         && (upstream_resp.status() == reqwest::StatusCode::FORBIDDEN
             || upstream_resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE)
     {
@@ -1269,7 +1271,11 @@ fn infer_audio_mime(url: &str, format: &str) -> String {
     if fmt == "flac" || fmt.contains("flac") {
         return "audio/flac".to_owned();
     }
-    let path_lower = url.split('?').next().unwrap_or_default().to_ascii_lowercase();
+    let path_lower = url
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if path_lower.ends_with(".m4a") {
         "audio/mp4".to_owned()
     } else if path_lower.ends_with(".webm") {
@@ -1366,12 +1372,7 @@ async fn resolve_authorized_url(
             ProxyTarget::Buffered {
                 bytes,
                 content_type,
-            } => Some((
-                String::new(),
-                HashMap::new(),
-                content_type,
-                Some(bytes),
-            )),
+            } => Some((String::new(), HashMap::new(), content_type, Some(bytes))),
         };
     }
 
