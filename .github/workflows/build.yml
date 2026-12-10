@@ -106,8 +106,21 @@ jobs:
         run: |
           if (Test-Path package-lock.json) { npm ci } else { npm install }
 
-      - name: Build Tauri bundles
+      - name: Build Tauri bundles (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
         run: npx tauri build --target ${{ matrix.target }}
+
+      - name: Build Tauri bundles (Windows with retry)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            npx tauri build --target ${{ matrix.target }}
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Warning "tauri build attempt $attempt failed with exit code $LASTEXITCODE; retrying..."
+            Start-Sleep -Seconds 5
+          }
+          exit 1
 
       - name: Upload desktop bundles
         uses: actions/upload-artifact@v6
