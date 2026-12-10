@@ -134,7 +134,10 @@ impl YtMusicProvider {
                 for (k, v) in headers {
                     req_q = req_q.header(k, v);
                 }
-                req_q.send().await.map_err(|e| format!("qrange probe: {e}"))?
+                req_q
+                    .send()
+                    .await
+                    .map_err(|e| format!("qrange probe: {e}"))?
             }
             Ok(r)
                 if start == 0

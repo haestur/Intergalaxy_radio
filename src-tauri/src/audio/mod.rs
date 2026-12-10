@@ -512,7 +512,10 @@ impl HybridAudioSink {
         let mut offset: u64 = 0;
 
         while offset < clen {
-            let end = offset.saturating_add(CHUNK_SIZE).saturating_sub(1).min(clen - 1);
+            let end = offset
+                .saturating_add(CHUNK_SIZE)
+                .saturating_sub(1)
+                .min(clen - 1);
             let chunk_url = build_googlevideo_range_url(url, offset, end)
                 .map_err(|e| PlayerError::AudioBackend(format!("invalid googlevideo url: {e}")))?;
             let header_map = build_header_map(headers, None);
@@ -749,10 +752,8 @@ impl AudioSink for HybridAudioSink {
                 .await;
             let proxy_url = self.proxy_url_for(seq, is_hls);
             let vol = self.current_volume();
-            self.record_diagnostic(format!(
-                "mode=android fmt={format} mime={mime} host={host}"
-            ))
-            .await;
+            self.record_diagnostic(format!("mode=android fmt={format} mime={mime} host={host}"))
+                .await;
             if crate::android_media::play_url(&proxy_url, vol) {
                 self.using_native.store(true, Ordering::Relaxed);
                 return Ok(None);
