@@ -120,6 +120,7 @@ pub fn run() {
             commands::player_set_volume,
             commands::player_report_progress,
             commands::player_get_audio_diagnostic,
+            commands::player_get_yt_embed_base,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

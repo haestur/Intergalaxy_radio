@@ -673,3 +673,10 @@ pub async fn player_get_audio_diagnostic(
 ) -> Result<Option<String>, AppError> {
     Ok(state.audio_sink.last_diagnostic().await)
 }
+
+#[tauri::command]
+pub async fn player_get_yt_embed_base(
+    state: tauri::State<'_, AppState>,
+) -> Result<String, AppError> {
+    Ok(state.audio_sink.yt_embed_base_url())
+}

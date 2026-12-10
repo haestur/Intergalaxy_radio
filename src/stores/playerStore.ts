@@ -25,6 +25,18 @@ let loadedStreamUrl: string | null = null;
 let loadedPlaybackKey: string | null = null;
 let lastProgressSyncMs = 0;
 
+let ytIframe: HTMLIFrameElement | null = null;
+let ytOrigin: string | null = null;
+let ytBridgeReady = false;
+let ytEmbedBasePromise: Promise<string | null> | null = null;
+let ytListenerAttached = false;
+let loadedYtKey: string | null = null;
+let lastYtStatus: string | null = null;
+let lastYtVolume: number | null = null;
+let lastYtReportedPosMs = 0;
+let lastYtProgressSyncMs = 0;
+let latestDesiredYtState: PlayerStateDto | null = null;
+
 function extractErrorMessage(err: unknown): string {
   if (err && typeof err === "object" && "message" in err) {
     const msg = (err as { message?: unknown }).message;
@@ -94,6 +106,231 @@ function getAudioElement(): HTMLAudioElement | null {
   return el;
 }
 
+function ytErrorDescription(code: number): string {
+  switch (code) {
+    case 2:
+      return "неверный идентификатор трека YouTube";
+    case 5:
+      return "ошибка HTML5-плеера YouTube";
+    case 100:
+      return "видео YouTube удалено или недоступно";
+    case 101:
+    case 150:
+    case 153:
+      return `встроенное воспроизведение YouTube запрещено (код ${code})`;
+    case -2:
+      return "не удалось загрузить YouTube IFrame API";
+    default:
+      return `код ${code}`;
+  }
+}
+
+function sendYtCommand(payload: Record<string, unknown>): void {
+  const win = ytIframe?.contentWindow;
+  if (!win || !ytOrigin) return;
+  win.postMessage({ ns: "ig-yt", ...payload }, ytOrigin);
+}
+
+function ensureYtMessageListener(): void {
+  if (ytListenerAttached || typeof window === "undefined") return;
+  ytListenerAttached = true;
+
+  window.addEventListener("message", (ev: MessageEvent) => {
+    if (ytOrigin && ev.origin !== ytOrigin) return;
+    if (ytIframe && ev.source !== ytIframe.contentWindow) return;
+    const data = ev.data as Record<string, unknown> | null;
+    if (!data || data.ns !== "ig-yt" || typeof data.event !== "string") return;
+
+    if (data.event === "ready") {
+      ytBridgeReady = true;
+      if (latestDesiredYtState) {
+        syncYtWebPlayback(latestDesiredYtState);
+      }
+      return;
+    }
+
+    if (!loadedYtKey) return;
+
+    if (data.event === "progress" || data.event === "state") {
+      const currentSec =
+        typeof data.currentTime === "number" && Number.isFinite(data.currentTime)
+          ? data.currentTime
+          : 0;
+      const posMs = Math.max(0, Math.floor(currentSec * 1000));
+      lastYtReportedPosMs = posMs;
+      setPlayerState("positionMs", posMs);
+      const now = Date.now();
+      if (now - lastYtProgressSyncMs >= 950) {
+        lastYtProgressSyncMs = now;
+        void tauriApi.reportPlayerProgress(posMs, false).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.event === "ended") {
+      const durSec =
+        typeof data.duration === "number" && Number.isFinite(data.duration)
+          ? data.duration
+          : lastYtReportedPosMs / 1000;
+      const finalMs = Math.max(0, Math.floor(durSec * 1000));
+      loadedYtKey = null;
+      lastYtStatus = null;
+      void tauriApi
+        .reportPlayerProgress(finalMs, true)
+        .then((next) => {
+          applyPlayerEvent(next);
+        })
+        .catch(() => {});
+      return;
+    }
+
+    if (data.event === "error") {
+      const code =
+        typeof data.code === "number" && Number.isFinite(data.code)
+          ? data.code
+          : -1;
+      setPlaybackError(`Ошибка YouTube WebPlayback: ${ytErrorDescription(code)}`);
+    }
+  });
+}
+
+function getYtEmbedBaseCached(): Promise<string | null> {
+  if (!ytEmbedBasePromise) {
+    ytEmbedBasePromise = tauriApi
+      .getYtEmbedBase()
+      .then((url) => {
+        if (!url) {
+          ytEmbedBasePromise = null;
+          return null;
+        }
+        return url;
+      })
+      .catch(() => {
+        ytEmbedBasePromise = null;
+        return null;
+      });
+  }
+  return ytEmbedBasePromise;
+}
+
+function ensureYtIframe(baseUrl: string): HTMLIFrameElement | null {
+  if (typeof document === "undefined" || !document.body) return null;
+  ensureYtMessageListener();
+
+  if (ytIframe) {
+    return ytIframe;
+  }
+
+  try {
+    ytOrigin = new URL(baseUrl).origin;
+  } catch {
+    return null;
+  }
+
+  const iframe = document.createElement("iframe");
+  iframe.id = "ig-yt-web-player";
+  iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+  iframe.setAttribute("allow", "autoplay; encrypted-media; fullscreen");
+  iframe.style.position = "fixed";
+  iframe.style.right = "0";
+  iframe.style.bottom = "0";
+  iframe.style.width = "2px";
+  iframe.style.height = "2px";
+  iframe.style.opacity = "0.01";
+  iframe.style.pointerEvents = "none";
+  iframe.style.border = "0";
+  iframe.style.zIndex = "-1";
+  iframe.tabIndex = -1;
+  iframe.setAttribute("aria-hidden", "true");
+  ytBridgeReady = false;
+  iframe.src = baseUrl;
+  document.body.appendChild(iframe);
+  ytIframe = iframe;
+  return iframe;
+}
+
+function stopYtWebPlayback(): void {
+  latestDesiredYtState = null;
+  if (loadedYtKey !== null) {
+    loadedYtKey = null;
+    lastYtStatus = null;
+    lastYtReportedPosMs = 0;
+    sendYtCommand({ cmd: "stop" });
+  }
+}
+
+function syncYtWebPlayback(next: PlayerStateDto): void {
+  const wp = next.webPlayback ?? null;
+  if (!wp || wp.provider !== "ytmusic" || next.status === "stopped") {
+    stopYtWebPlayback();
+    return;
+  }
+
+  latestDesiredYtState = next;
+  const ytKey = `${next.currentTrack?.id ?? ""}|ytmusic|${wp.externalId}`;
+
+  if (!ytIframe) {
+    void getYtEmbedBaseCached().then((baseUrl) => {
+      if (!baseUrl) return;
+      const latest = latestDesiredYtState;
+      if (
+        !latest ||
+        latest.status === "stopped" ||
+        latest.webPlayback?.provider !== "ytmusic"
+      ) {
+        return;
+      }
+      const created = ensureYtIframe(baseUrl);
+      if (created && ytBridgeReady) {
+        syncYtWebPlayback(latest);
+      }
+    });
+    return;
+  }
+
+  if (!ytBridgeReady) {
+    return;
+  }
+
+  if (loadedYtKey !== ytKey) {
+    loadedYtKey = ytKey;
+    lastYtStatus = next.status;
+    lastYtVolume = next.volume;
+    lastYtReportedPosMs = next.positionMs;
+    lastYtProgressSyncMs = 0;
+    sendYtCommand({
+      cmd: "load",
+      videoId: wp.externalId,
+      startSeconds: Math.max(0, next.positionMs / 1000),
+      volume: next.volume,
+      autoplay: next.status === "playing" || next.status === "buffering",
+    });
+    return;
+  }
+
+  if (lastYtVolume !== next.volume) {
+    lastYtVolume = next.volume;
+    sendYtCommand({ cmd: "volume", volume: next.volume });
+  }
+
+  if (Math.abs(next.positionMs - lastYtReportedPosMs) > 2500) {
+    lastYtReportedPosMs = next.positionMs;
+    sendYtCommand({
+      cmd: "seek",
+      positionSec: Math.max(0, next.positionMs / 1000),
+    });
+  }
+
+  if (next.status !== lastYtStatus) {
+    lastYtStatus = next.status;
+    if (next.status === "paused") {
+      sendYtCommand({ cmd: "pause" });
+    } else if (next.status === "playing") {
+      sendYtCommand({ cmd: "play" });
+    }
+  }
+}
+
 function syncAudioElement(next: PlayerStateDto): void {
   const el = getAudioElement();
   if (!el) return;
@@ -150,6 +387,7 @@ export function applyPlayerEvent(next: PlayerStateDto): void {
     webPlayback: next.webPlayback ?? null,
   });
   syncAudioElement(next);
+  syncYtWebPlayback(next);
 }
 
 export async function refreshPlayerState(): Promise<void> {
@@ -244,6 +482,10 @@ export async function seekTo(positionMs: number): Promise<void> {
   if (audioEl && loadedStreamUrl) {
     audioEl.currentTime = clamped / 1000;
   }
+  if (loadedYtKey) {
+    lastYtReportedPosMs = clamped;
+    sendYtCommand({ cmd: "seek", positionSec: clamped / 1000 });
+  }
   try {
     const next = await tauriApi.seekPlayer(clamped);
     applyPlayerEvent(next);
@@ -257,6 +499,10 @@ export async function updateVolume(volume: number): Promise<void> {
   setPlayerState("volume", clamped);
   if (audioEl) {
     audioEl.volume = clamped;
+  }
+  if (loadedYtKey) {
+    lastYtVolume = clamped;
+    sendYtCommand({ cmd: "volume", volume: clamped });
   }
   try {
     const updated = await tauriApi.setPlayerVolume(clamped);

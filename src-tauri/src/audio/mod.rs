@@ -41,6 +41,7 @@ struct ProxyState {
     token: String,
     port: u16,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
     active_target: RwLock<Option<ProxyTarget>>,
     allowed_hls_urls: RwLock<AllowedUrlSet>,
     stream_seq: AtomicU64,
@@ -110,6 +111,7 @@ mod desktop_rodio {
         playing_or_paused: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         position_ms: Arc<AtomicU64>,
+        init_error: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     impl DesktopRodioHandle {
@@ -119,19 +121,31 @@ mod desktop_rodio {
             let playing_or_paused = Arc::new(AtomicBool::new(false));
             let finished = Arc::new(AtomicBool::new(false));
             let position_ms = Arc::new(AtomicU64::new(0));
+            let init_error = Arc::new(std::sync::Mutex::new(None));
 
             let avail_clone = Arc::clone(&available);
             let active_clone = Arc::clone(&playing_or_paused);
             let fin_clone = Arc::clone(&finished);
             let pos_clone = Arc::clone(&position_ms);
+            let err_clone = Arc::clone(&init_error);
 
             let spawn_res = std::thread::Builder::new()
                 .name("rodio-audio".to_owned())
                 .spawn(move || {
-                    run_rodio_loop(cmd_rx, avail_clone, active_clone, fin_clone, pos_clone);
+                    run_rodio_loop(
+                        cmd_rx,
+                        avail_clone,
+                        active_clone,
+                        fin_clone,
+                        pos_clone,
+                        err_clone,
+                    );
                 });
             if let Err(err) = spawn_res {
                 warn!("failed to spawn desktop rodio thread: {err}");
+                if let Ok(mut guard) = init_error.lock() {
+                    *guard = Some(err.to_string());
+                }
             }
 
             Self {
@@ -140,11 +154,16 @@ mod desktop_rodio {
                 playing_or_paused,
                 finished,
                 position_ms,
+                init_error,
             }
         }
 
         pub fn is_available(&self) -> bool {
             self.available.load(Ordering::Relaxed)
+        }
+
+        pub fn init_error(&self) -> Option<String> {
+            self.init_error.lock().ok().and_then(|guard| guard.clone())
         }
 
         pub fn play_bytes(&self, bytes: Vec<u8>, volume: f32) -> Result<(), String> {
@@ -214,11 +233,15 @@ mod desktop_rodio {
         playing_or_paused: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         position_ms: Arc<AtomicU64>,
+        init_error: Arc<std::sync::Mutex<Option<String>>>,
     ) {
         let output = match OutputStream::try_default() {
             Ok(out) => out,
             Err(err) => {
                 warn!("rodio output stream unavailable, falling back to webview audio: {err}");
+                if let Ok(mut guard) = init_error.lock() {
+                    *guard = Some(err.to_string());
+                }
                 drain_unavailable_loop(cmd_rx);
                 return;
             }
@@ -339,6 +362,14 @@ impl HybridAudioSink {
             .map_err(|err| {
                 PlayerError::AudioBackend(format!("failed to create audio http client: {err}"))
             })?;
+        // Streaming HTTP proxy connections intentionally avoid a short read_timeout
+        // because WebView `<audio>` pauses socket reads while buffered ahead.
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|err| {
+                PlayerError::AudioBackend(format!("failed to create streaming http client: {err}"))
+            })?;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| {
             PlayerError::AudioBackend(format!("failed to bind audio proxy listener: {err}"))
@@ -355,6 +386,7 @@ impl HybridAudioSink {
             token,
             port,
             http,
+            stream_http,
             active_target: RwLock::new(None),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
             stream_seq: AtomicU64::new(0),
@@ -381,6 +413,14 @@ impl HybridAudioSink {
     /// Returns the most recent non-secret audio sink/proxy diagnostic line, if any.
     pub async fn last_diagnostic(&self) -> Option<String> {
         self.proxy.last_diagnostic.read().await.clone()
+    }
+
+    /// Returns the local HTTP URL serving the YouTube IFrame WebPlayback bridge.
+    pub fn yt_embed_base_url(&self) -> String {
+        format!(
+            "http://localhost:{}/yt-player/{}",
+            self.proxy.port, self.proxy.token
+        )
     }
 
     async fn record_diagnostic(&self, note: String) {
@@ -791,7 +831,19 @@ impl AudioSink for HybridAudioSink {
                 Some(reason) => {
                     format!("mode=remote fmt={format} mime={mime} host={host} pre={reason}")
                 }
-                None => format!("mode=remote fmt={format} mime={mime} host={host}"),
+                None => {
+                    let rodio_reason = if !self.rodio.is_available() {
+                        self.rodio.init_error()
+                    } else {
+                        None
+                    };
+                    match rodio_reason {
+                        Some(err) => {
+                            format!("mode=remote fmt={format} mime={mime} host={host} rodio={err}")
+                        }
+                        None => format!("mode=remote fmt={format} mime={mime} host={host}"),
+                    }
+                }
             };
             self.record_diagnostic(note).await;
             Ok(Some(self.proxy_url_for(seq, is_hls)))
@@ -1217,6 +1269,10 @@ async fn handle_proxy_connection(
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let yt_player_path = format!("/yt-player/{}", proxy.token);
+    if path == yt_player_path {
+        return write_yt_player_html_response(&mut socket, query, is_head).await;
+    }
     let resolved = resolve_authorized_url(&proxy, path, query).await;
     let Some((upstream_url, upstream_headers, fallback_mime, buffered_bytes)) = resolved else {
         write_simple_response(&mut socket, 403, "Forbidden").await?;
@@ -1236,13 +1292,15 @@ async fn handle_proxy_connection(
 
     let req_headers = build_header_map(&upstream_headers, range_header.as_deref());
     let req = if is_head {
-        proxy.http.head(&upstream_url)
+        proxy.stream_http.head(&upstream_url)
     } else {
-        proxy.http.get(&upstream_url)
+        proxy.stream_http.get(&upstream_url)
     };
     let mut upstream_resp = match req.headers(req_headers).send().await {
         Ok(r) => r,
         Err(err) => {
+            let host = short_host(&upstream_url);
+            *proxy.last_diagnostic.write().await = Some(format!("proxy 502 host={host}: {err}"));
             warn!("upstream proxy request error: {err}");
             write_simple_response(&mut socket, 502, "Bad Gateway").await?;
             return Ok(());
@@ -1281,9 +1339,9 @@ async fn handle_proxy_connection(
         if let Ok(q_url) = build_googlevideo_range_url(&upstream_url, start, chunk_end) {
             let plain_headers = build_header_map(&upstream_headers, None);
             let retry_req = if is_head {
-                proxy.http.head(q_url)
+                proxy.stream_http.head(q_url)
             } else {
-                proxy.http.get(q_url)
+                proxy.stream_http.get(q_url)
             };
             if let Ok(retry_resp) = retry_req.headers(plain_headers).send().await {
                 if retry_resp.status().is_success() {
@@ -1303,9 +1361,9 @@ async fn handle_proxy_connection(
     {
         let plain_headers = build_header_map(&upstream_headers, None);
         let retry_req = if is_head {
-            proxy.http.head(&upstream_url)
+            proxy.stream_http.head(&upstream_url)
         } else {
-            proxy.http.get(&upstream_url)
+            proxy.stream_http.get(&upstream_url)
         };
         if let Ok(retry_resp) = retry_req.headers(plain_headers).send().await {
             if retry_resp.status().is_success() {
@@ -1887,6 +1945,231 @@ async fn write_simple_response(
         .map_err(|e| format!("write error: {e}"))
 }
 
+fn sanitize_youtube_video_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .then_some(trimmed)
+}
+
+async fn write_yt_player_html_response(
+    socket: &mut TcpStream,
+    query: &str,
+    is_head: bool,
+) -> Result<(), String> {
+    let initial_video_id = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(k, v)| (k == "v").then(|| sanitize_youtube_video_id(v)).flatten())
+        .unwrap_or("");
+    let html = YT_PLAYER_BRIDGE_HTML.replace("__INITIAL_VIDEO_ID__", initial_video_id);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Referrer-Policy: strict-origin-when-cross-origin\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        html.len()
+    );
+    socket
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|e| format!("write header error: {e}"))?;
+    if !is_head {
+        socket
+            .write_all(html.as_bytes())
+            .await
+            .map_err(|e| format!("write body error: {e}"))?;
+    }
+    Ok(())
+}
+
+const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <style>
+    html, body, #yt-player { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0D0F14; }
+  </style>
+</head>
+<body>
+  <div id="yt-player"></div>
+  <script>
+    (function () {
+      const VALID_ID = /^[A-Za-z0-9_-]{1,32}$/;
+      let player = null;
+      let ready = false;
+      let pendingCmds = [];
+      let desiredVolume = 100;
+      let tickTimer = null;
+
+      function emit(payload) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(Object.assign({ ns: "ig-yt" }, payload), "*");
+          }
+        } catch (_) {}
+      }
+
+      function safeId(raw) {
+        return typeof raw === "string" && VALID_ID.test(raw) ? raw : "";
+      }
+
+      function stopTicker() {
+        if (tickTimer !== null) {
+          clearInterval(tickTimer);
+          tickTimer = null;
+        }
+      }
+
+      function startTicker() {
+        if (tickTimer !== null) return;
+        tickTimer = setInterval(function () {
+          if (!player || !ready) return;
+          try {
+            const st = player.getPlayerState();
+            if (st === 1) {
+              emit({
+                event: "progress",
+                currentTime: Number(player.getCurrentTime() || 0),
+                duration: Number(player.getDuration() || 0)
+              });
+            }
+          } catch (_) {}
+        }, 500);
+      }
+
+      function applyCommand(msg) {
+        if (!msg || typeof msg !== "object" || msg.ns !== "ig-yt") return;
+        if (typeof msg.volume === "number" && Number.isFinite(msg.volume)) {
+          desiredVolume = Math.max(0, Math.min(100, Math.round(msg.volume * 100)));
+        }
+        if (!ready || !player) {
+          if (msg.cmd === "load") {
+            pendingCmds = [msg];
+          } else {
+            pendingCmds.push(msg);
+          }
+          return;
+        }
+        try {
+          player.setVolume(desiredVolume);
+          if (msg.cmd === "load") {
+            const vid = safeId(msg.videoId);
+            if (!vid) return;
+            const startSec = typeof msg.startSeconds === "number" && Number.isFinite(msg.startSeconds)
+              ? Math.max(0, msg.startSeconds)
+              : 0;
+            if (msg.autoplay !== false) {
+              player.loadVideoById({ videoId: vid, startSeconds: startSec });
+            } else {
+              player.cueVideoById({ videoId: vid, startSeconds: startSec });
+            }
+          } else if (msg.cmd === "play") {
+            player.playVideo();
+          } else if (msg.cmd === "pause") {
+            player.pauseVideo();
+          } else if (msg.cmd === "seek") {
+            const pos = typeof msg.positionSec === "number" && Number.isFinite(msg.positionSec)
+              ? Math.max(0, msg.positionSec)
+              : 0;
+            player.seekTo(pos, true);
+          } else if (msg.cmd === "volume") {
+            player.setVolume(desiredVolume);
+          } else if (msg.cmd === "stop") {
+            stopTicker();
+            player.stopVideo();
+          }
+        } catch (err) {
+          emit({ event: "error", code: -1, detail: String(err) });
+        }
+      }
+
+      window.addEventListener("message", function (ev) {
+        if (ev.source !== window.parent) return;
+        applyCommand(ev.data);
+      });
+
+      const initialId = safeId("__INITIAL_VIDEO_ID__");
+
+      window.onYouTubeIframeAPIReady = function () {
+        const opts = {
+          width: "320",
+          height: "180",
+          playerVars: {
+            autoplay: initialId ? 1 : 0,
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            modestbranding: 1,
+            playsinline: 1,
+            rel: 0,
+            origin: window.location.origin
+          },
+          events: {
+            onReady: function () {
+              ready = true;
+              try {
+                player.setVolume(desiredVolume);
+              } catch (_) {}
+              emit({ event: "ready" });
+              const queued = pendingCmds.slice();
+              pendingCmds = [];
+              for (let i = 0; i < queued.length; i++) {
+                applyCommand(queued[i]);
+              }
+            },
+            onStateChange: function (ev) {
+              const st = ev && typeof ev.data === "number" ? ev.data : -1;
+              let currentTime = 0;
+              let duration = 0;
+              try {
+                currentTime = Number(player.getCurrentTime() || 0);
+                duration = Number(player.getDuration() || 0);
+              } catch (_) {}
+              if (st === 1) {
+                startTicker();
+              } else {
+                stopTicker();
+              }
+              if (st === 0) {
+                emit({ event: "ended", duration: duration || currentTime });
+              } else {
+                emit({ event: "state", ytState: st, currentTime: currentTime, duration: duration });
+              }
+            },
+            onError: function (ev) {
+              stopTicker();
+              const code = ev && typeof ev.data === "number" ? ev.data : -1;
+              emit({ event: "error", code: code });
+            }
+          }
+        };
+        if (initialId) {
+          opts.videoId = initialId;
+        }
+        player = new YT.Player("yt-player", opts);
+      };
+
+      const s = document.createElement("script");
+      s.src = "https://www.youtube.com/iframe_api";
+      s.async = true;
+      s.onerror = function () {
+        emit({ event: "error", code: -2 });
+      };
+      document.head.appendChild(s);
+    })();
+  </script>
+</body>
+</html>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,6 +2180,7 @@ mod tests {
             token: "secret123".to_owned(),
             port: 43210,
             http: reqwest::Client::new(),
+            stream_http: reqwest::Client::new(),
             active_target: RwLock::new(Some(ProxyTarget::Remote {
                 url: "https://cdn.example.com/hls/master.m3u8".to_owned(),
                 headers: HashMap::new(),
@@ -1968,6 +2252,39 @@ mod tests {
             .expect("req");
         assert_eq!(ok.status().as_u16(), 206);
         assert_eq!(ok.text().await.expect("body"), "hello");
+    }
+
+    #[tokio::test]
+    async fn serves_yt_player_html_with_valid_token_only() {
+        let sink = HybridAudioSink::new().await.expect("sink");
+        let client = reqwest::Client::new();
+
+        let forbidden = client
+            .get(format!(
+                "http://127.0.0.1:{}/yt-player/wrong",
+                sink.proxy.port
+            ))
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(forbidden.status().as_u16(), 403);
+
+        let embed_url = format!(
+            "{}?v={}",
+            sink.yt_embed_base_url().replace("localhost", "127.0.0.1"),
+            "dQw4w9WgXcQ<script>"
+        );
+        let ok = client.get(embed_url).send().await.expect("req");
+        assert_eq!(ok.status().as_u16(), 200);
+        assert_eq!(
+            ok.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+        let html = ok.text().await.expect("html");
+        assert!(html.contains("https://www.youtube.com/iframe_api"));
+        assert!(!html.contains("<script>\""));
     }
 
     #[cfg(not(target_os = "android"))]

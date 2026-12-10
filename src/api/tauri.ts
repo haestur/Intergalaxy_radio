@@ -295,6 +295,11 @@ export const tauriApi = {
     return invoke<string | null>("player_get_audio_diagnostic");
   },
 
+  async getYtEmbedBase(): Promise<string | null> {
+    if (!hasTauriRuntime()) return null;
+    return invoke<string>("player_get_yt_embed_base");
+  },
+
   async onPlayerStateChanged(
     handler: (payload: PlayerStateDto) => void,
   ): Promise<UnlistenFn> {

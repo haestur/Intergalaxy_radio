@@ -961,7 +961,16 @@ impl MusicProvider for YtMusicProvider {
         }
 
         if !last_reason.is_empty() {
-            warn!(video_id = external_id, reason = %last_reason, "ytmusic get_stream exhausted");
+            warn!(video_id = external_id, reason = %last_reason, "ytmusic direct streams unavailable");
+        }
+        if is_production {
+            // YouTube blocks raw googlevideo CDN fetches without a live BotGuard/PO-Token
+            // JS challenge; fall back cleanly to the official IFrame Player WebPlayback bridge.
+            return Ok(StreamPayload::WebPlayback {
+                provider: ProviderId::Ytmusic,
+                external_id: external_id.to_owned(),
+                access_token: String::new(),
+            });
         }
         let reason = if last_reason.is_empty() {
             "no direct adaptive audio stream in player response".to_owned()
