@@ -6,8 +6,107 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Тег релиза (например v0.49.0). Оставьте пустым — определится из коммита или тега на HEAD."
+        required: false
+        type: string
+      release_notes:
+        description: "Release notes (если пусто — берутся из описания/комментариев коммита)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  release-meta:
+    name: Detect Release Tag from Commit
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    outputs:
+      should_release: ${{ steps.detect.outputs.should_release }}
+      tag: ${{ steps.detect.outputs.tag }}
+      is_prerelease: ${{ steps.detect.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Resolve release tag from input, HEAD tag, or commit message
+        id: detect
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          git fetch --tags --quiet || true
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def normalize_tag(raw: str) -> str:
+              val = raw.strip()
+              if not val:
+                  return ""
+              if val[0].isdigit():
+                  return f"v{val}"
+              if val[0] == "V" and len(val) > 1 and val[1].isdigit():
+                  return f"v{val[1:]}"
+              return val
+
+          tag = normalize_tag(os.environ.get("INPUT_TAG", ""))
+
+          if not tag:
+              head_tags = git("tag", "--points-at", "HEAD", "--sort=-v:refname", "v*").splitlines()
+              if head_tags:
+                  tag = head_tags[0].strip()
+
+          if not tag:
+              subject = git("log", "-1", "--format=%s")
+              body = git("log", "-1", "--format=%b")
+
+              ver = r"(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)"
+              patterns_subject = [
+                  rf"(?<![A-Za-z0-9._-])[vV]{ver}(?![A-Za-z0-9._-])",
+                  rf"(?i)(?:^|[\s\[\(])(?:release|build|update|version|tag)[:\s]+[vV]?{ver}(?=$|[\s\]\),:;—–-])",
+              ]
+              for pat in patterns_subject:
+                  m = re.search(pat, subject)
+                  if m:
+                      tag = f"v{m.group(1)}"
+                      break
+
+              if not tag and body:
+                  pat_body = rf"(?im)(?:^\s*(?:release|tag|version)\s*:\s*[vV]?{ver}\s*$|\[(?:release|tag)\s+[vV]?{ver}\])"
+                  m = re.search(pat_body, body)
+                  if m:
+                      ver_val = m.group(1) or m.group(2)
+                      tag = f"v{ver_val}"
+
+          should_release = "true" if tag else "false"
+          is_prerelease = "true" if ("-" in tag) else "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"should_release={should_release}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as s:
+                  if tag:
+                      s.write(f"### Release detected: `{tag}` (prerelease: `{is_prerelease}`)\n")
+                  else:
+                      s.write("### CI build only (no release version tag detected in commit)\n")
+          PY
+
   check-rust:
     name: Rust fmt, clippy & tests
     runs-on: ubuntu-22.04
@@ -222,3 +321,95 @@ jobs:
           name: android-apk
           path: src-tauri/gen/android/app/build/outputs/apk/universal/release/intergalactic-radio-signed.apk
           if-no-files-found: warn
+
+  release:
+    name: Publish GitHub Release (${{ needs.release-meta.outputs.tag }})
+    needs: [release-meta, build-desktop, build-android]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.release-meta.outputs.should_release == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release notes from commit comments
+        env:
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True)
+
+          input_notes = os.environ.get("INPUT_NOTES", "").strip()
+          if input_notes:
+              notes = input_notes
+          else:
+              subject = git("log", "-1", "--format=%s").strip()
+              body = git("log", "-1", "--format=%b").strip()
+              full = git("log", "-1", "--format=%B").strip()
+
+              bare_version_subject = re.fullmatch(
+                  r"(?i)[\[\(]?(?:(?:release|build|update|version|tag)[:\s]+)?[vV]?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?[\]\)]?",
+                  subject,
+              )
+              if body and bare_version_subject:
+                  notes = body
+              elif body:
+                  notes = full
+              else:
+                  notes = subject
+
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          PY
+          echo "=== Release Notes ==="
+          cat release_notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-meta.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.release-meta.outputs.is_prerelease }}
+        run: |
+          mapfile -t ASSETS < <(find release-assets -type f | sort)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release artifacts found in release-assets/"
+            exit 1
+          fi
+
+          echo "Release assets (${#ASSETS[@]}):"
+          printf ' - %s\n' "${ASSETS[@]}"
+
+          PRERELEASE_FLAG=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "Intergalactic Radio ${RELEASE_TAG}" \
+              --notes-file release_notes.md
+            gh release upload "$RELEASE_TAG" --clobber "${ASSETS[@]}"
+          else
+            gh release create "$RELEASE_TAG" \
+              "${ASSETS[@]}" \
+              --target "${{ github.sha }}" \
+              --title "Intergalactic Radio ${RELEASE_TAG}" \
+              --notes-file release_notes.md \
+              "${PRERELEASE_FLAG[@]}"
+          fi
+
