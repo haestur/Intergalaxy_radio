@@ -239,10 +239,7 @@ impl YtMusicProvider {
             return Ok(());
         }
 
-        let (total_opt, _) = self.probe_range_slice(url, headers, 0, 2_047).await?;
-        if total_opt.is_some_and(|total| total > 131_072) {
-            let _ = self.probe_range_slice(url, headers, 65_536, 67_583).await?;
-        }
+        let _ = self.probe_range_slice(url, headers, 0, 2_047).await?;
         Ok(())
     }
 
@@ -296,67 +293,87 @@ impl YtMusicProvider {
         req: reqwest::RequestBuilder,
         creds: &StoredCredentials,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        Self::apply_auth_for_origin(req, creds, "https://music.youtube.com")
+        Self::apply_auth_with_client(
+            req,
+            creds,
+            "https://music.youtube.com",
+            BROWSER_UA,
+            "67",
+            YTM_CLIENT_VERSION,
+        )
     }
 
-    fn apply_auth_for_origin(
+    fn apply_auth_with_client(
         req: reqwest::RequestBuilder,
         creds: &StoredCredentials,
         origin: &str,
+        user_agent: &str,
+        client_name_id: &str,
+        client_version: &str,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let mut builder = req
-            .header("User-Agent", BROWSER_UA)
-            .header("Accept", "*/*")
-            .header("Referer", format!("{origin}/"))
-            .header("X-Youtube-Client-Name", "67")
-            .header("X-Youtube-Client-Version", YTM_CLIENT_VERSION);
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-        if let Some(token) = creds
+        let mut map = HeaderMap::new();
+        let insert_hdr = |m: &mut HeaderMap, k: &str, v: &str| {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                m.insert(name, val);
+            }
+        };
+
+        insert_hdr(&mut map, "User-Agent", user_agent);
+        insert_hdr(&mut map, "Accept", "*/*");
+        insert_hdr(&mut map, "Origin", origin);
+        insert_hdr(&mut map, "X-Origin", origin);
+        insert_hdr(&mut map, "Referer", &format!("{origin}/"));
+        insert_hdr(&mut map, "X-Youtube-Client-Name", client_name_id);
+        insert_hdr(&mut map, "X-Youtube-Client-Version", client_version);
+
+        let token_opt = creds
             .access_token
             .as_deref()
-            .filter(|t| !t.trim().is_empty())
-        {
-            builder = builder.bearer_auth(token);
-        } else if creds.headers.is_empty() {
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+
+        if token_opt.is_none() && creds.headers.is_empty() {
             return Err(ProviderError::AuthExpired {
                 provider: ProviderId::Ytmusic,
             });
         }
 
-        let mut has_explicit_auth = false;
-        let mut has_origin = false;
-        let mut has_x_origin = false;
+        let mut captured_auth: Option<&str> = None;
         for (k, v) in &creds.headers {
             if k.eq_ignore_ascii_case("user-agent")
+                || k.eq_ignore_ascii_case("accept")
                 || k.eq_ignore_ascii_case("accept-encoding")
                 || k.eq_ignore_ascii_case("content-length")
                 || k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("origin")
+                || k.eq_ignore_ascii_case("x-origin")
+                || k.eq_ignore_ascii_case("referer")
+                || k.eq_ignore_ascii_case("x-youtube-client-name")
+                || k.eq_ignore_ascii_case("x-youtube-client-version")
             {
                 continue;
             }
             if k.eq_ignore_ascii_case("authorization") {
-                has_explicit_auth = true;
-            } else if k.eq_ignore_ascii_case("origin") {
-                has_origin = true;
-            } else if k.eq_ignore_ascii_case("x-origin") {
-                has_x_origin = true;
+                captured_auth = Some(v.as_str());
+                continue;
             }
-            builder = builder.header(k, v);
+            insert_hdr(&mut map, k, v);
         }
 
-        if !has_origin {
-            builder = builder.header("Origin", origin);
-        }
-        if !has_x_origin {
-            builder = builder.header("X-Origin", origin);
+        if let Some(token) = token_opt {
+            insert_hdr(&mut map, "Authorization", &format!("Bearer {token}"));
+        } else if let Some(hash) = Self::compute_sapisid_hash_for_origin(&creds.headers, origin) {
+            insert_hdr(&mut map, "Authorization", &hash);
+        } else if let Some(auth) = captured_auth {
+            insert_hdr(&mut map, "Authorization", auth);
         }
 
-        if !has_explicit_auth && creds.access_token.is_none() {
-            if let Some(hash) = Self::compute_sapisid_hash_for_origin(&creds.headers, origin) {
-                builder = builder.header("Authorization", hash);
-            }
-        }
-        Ok(builder)
+        Ok(req.headers(map))
     }
 
     /// Computes dynamic `SAPISIDHASH` Authorization header from a `Cookie` header.
@@ -420,6 +437,7 @@ impl YtMusicProvider {
         let first_raw: Value = decode_json(ProviderId::Ytmusic, first_resp).await?;
 
         let mut pages = vec![first_raw];
+        let mut seen_continuations = std::collections::HashSet::new();
         for _ in 1..max_pages {
             let Some(last_page) = pages.last() else {
                 break;
@@ -427,6 +445,9 @@ impl YtMusicProvider {
             let Some(continuation) = extract_ytm_continuation(last_page) else {
                 break;
             };
+            if !seen_continuations.insert(continuation.clone()) {
+                break;
+            }
             let mut next_url = url.clone();
             next_url
                 .query_pairs_mut()
@@ -435,17 +456,16 @@ impl YtMusicProvider {
                 "context": Self::innertube_context(),
                 "continuation": continuation
             });
-            let Ok(resp) = Self::apply_auth(self.client.post(next_url), creds)?
+            let resp = Self::apply_auth(self.client.post(next_url), creds)?
                 .json(&next_body)
                 .send()
-                .await
-            else {
-                break;
-            };
-            let Ok(next_raw) = decode_json::<Value>(ProviderId::Ytmusic, resp).await else {
-                break;
-            };
-            pages.push(next_raw);
+                .await?;
+            match decode_json::<Value>(ProviderId::Ytmusic, resp).await {
+                Ok(next_raw) => pages.push(next_raw),
+                Err(err @ ProviderError::AuthExpired { .. })
+                | Err(err @ ProviderError::RateLimited { .. }) => return Err(err),
+                Err(_) => break,
+            }
         }
         Ok(pages)
     }
@@ -495,11 +515,25 @@ impl MusicProvider for YtMusicProvider {
             "/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/",
             "activeAccountHeaderRenderer/accountName/runs/0/text"
         );
-        let display_name = parsed
+        let parsed_name = parsed
             .pointer(pointer)
             .and_then(|t| t.as_str())
-            .map(str::to_owned)
-            .or_else(|| Some("YouTube Music".to_owned()));
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let is_production = self.api_base == DEFAULT_API_BASE;
+        if is_production && parsed_name.is_none() && creds.access_token.is_none() {
+            let has_header = parsed
+                .pointer("/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer")
+                .is_some();
+            if !has_header {
+                return Err(ProviderError::AuthExpired {
+                    provider: ProviderId::Ytmusic,
+                });
+            }
+        }
+        let display_name = parsed_name.or_else(|| Some("YouTube Music".to_owned()));
 
         let mut saved = creds;
         saved.external_user_id = Some("ytm-account".to_owned());
@@ -578,18 +612,18 @@ impl MusicProvider for YtMusicProvider {
                     label: "ANDROID_VR",
                     url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
                     user_agent: concat!(
-                        "com.google.android.apps.youtube.vr.oculus/1.71.26 ",
+                        "com.google.android.apps.youtube.vr.oculus/1.61.48 ",
                         "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
                     ),
                     client_name_id: Some("28"),
-                    client_version: Some("1.71.26"),
+                    client_version: Some("1.61.48"),
                     use_cookie_auth: false,
                     auth_origin: "https://www.youtube.com",
                     send_html5_pref: false,
                     context: json!({
                         "client": {
                             "clientName": "ANDROID_VR",
-                            "clientVersion": "1.71.26",
+                            "clientVersion": "1.61.48",
                             "deviceMake": "Oculus",
                             "deviceModel": "Quest 3",
                             "osName": "Android",
@@ -597,6 +631,27 @@ impl MusicProvider for YtMusicProvider {
                             "androidSdkVersion": 32,
                             "hl": "en",
                             "gl": "US"
+                        }
+                    }),
+                },
+                YtmPlayerAttempt {
+                    label: "TVHTML5_SIMPLY",
+                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
+                    user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                    client_name_id: Some("85"),
+                    client_version: Some("2.0"),
+                    use_cookie_auth: false,
+                    auth_origin: "https://www.youtube.com",
+                    send_html5_pref: true,
+                    context: json!({
+                        "client": {
+                            "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                            "clientVersion": "2.0",
+                            "hl": "en",
+                            "gl": "US"
+                        },
+                        "thirdParty": {
+                            "embedUrl": "https://www.youtube.com/"
                         }
                     }),
                 },
@@ -681,6 +736,8 @@ impl MusicProvider for YtMusicProvider {
 
         let mut last_reason = String::new();
         let mut saw_candidates = false;
+        let mut embed_explicitly_blocked = false;
+        let mut video_hard_unavailable = false;
         for mut attempt in attempts {
             let client_visitor = if is_production && !attempt.use_cookie_auth {
                 self.ensure_visitor_data_for_client(
@@ -728,20 +785,15 @@ impl MusicProvider for YtMusicProvider {
                 })
             };
             let req = if attempt.use_cookie_auth {
-                let mut builder = Self::apply_auth_for_origin(
+                Self::apply_auth_with_client(
                     self.client.post(parsed_url),
                     &creds,
                     attempt.auth_origin,
+                    attempt.user_agent,
+                    attempt.client_name_id.unwrap_or("67"),
+                    attempt.client_version.unwrap_or(YTM_CLIENT_VERSION),
                 )?
-                .header("User-Agent", attempt.user_agent)
-                .timeout(Duration::from_secs(5));
-                if let Some(cid) = attempt.client_name_id {
-                    builder = builder.header("X-Youtube-Client-Name", cid);
-                }
-                if let Some(cver) = attempt.client_version {
-                    builder = builder.header("X-Youtube-Client-Version", cver);
-                }
-                builder
+                .timeout(Duration::from_secs(5))
             } else {
                 let mut builder = self
                     .client
@@ -769,6 +821,18 @@ impl MusicProvider for YtMusicProvider {
                 continue;
             };
             if let Some(ps) = &player.playability_status {
+                if ps.playable_in_embed == Some(false) {
+                    embed_explicitly_blocked = true;
+                }
+                let st_upper = ps.status.as_deref().unwrap_or("").to_ascii_uppercase();
+                let msg_lower = ps.reason.as_deref().unwrap_or("").to_ascii_lowercase();
+                if st_upper == "ERROR"
+                    || msg_lower.contains("video unavailable")
+                    || msg_lower.contains("private video")
+                    || msg_lower.contains("has been removed")
+                {
+                    video_hard_unavailable = true;
+                }
                 if let Some(msg) = ps.reason.as_deref().filter(|s| !s.is_empty()) {
                     last_reason = format!("{}: {msg}", ps.status.as_deref().unwrap_or("ERROR"));
                 } else if let Some(st) = ps.status.as_deref() {
@@ -797,7 +861,7 @@ impl MusicProvider for YtMusicProvider {
             }
         }
 
-        if is_production && !saw_candidates {
+        if is_production && !saw_candidates && !video_hard_unavailable {
             if let Some(watch_player) = self.fetch_watch_player_response(external_id, &creds).await
             {
                 for candidate in collect_streams_from_player(watch_player, BROWSER_UA)
@@ -817,7 +881,7 @@ impl MusicProvider for YtMusicProvider {
         if !last_reason.is_empty() {
             warn!(video_id = external_id, reason = %last_reason, "ytmusic direct streams unavailable");
         }
-        if is_production {
+        if is_production && !video_hard_unavailable && !embed_explicitly_blocked {
             // YouTube blocks raw googlevideo CDN fetches without a live BotGuard/PO-Token
             // JS challenge; fall back cleanly to the official IFrame Player WebPlayback bridge.
             return Ok(StreamPayload::WebPlayback {
@@ -1066,15 +1130,21 @@ fn parse_responsive_artist(item: &Value) -> Option<ExternalArtist> {
         "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/",
         "text/runs/0/navigationEndpoint/browseEndpoint/browseId"
     );
-    let browse_id = item
+    let raw_id = item
         .pointer("/navigationEndpoint/browseEndpoint/browseId")
         .or_else(|| item.pointer(flex_ptr))
-        .and_then(|v| v.as_str())?
-        .to_owned();
+        .and_then(|v| v.as_str())?;
 
-    if !browse_id.starts_with("UC") {
-        return None;
-    }
+    let browse_id = if raw_id.starts_with("UC") {
+        raw_id.to_owned()
+    } else {
+        let stripped = raw_id.strip_prefix("MPLA")?;
+        if stripped.starts_with("UC") {
+            stripped.to_owned()
+        } else {
+            return None;
+        }
+    };
 
     let name = extract_flex_column_text(item, 0)?;
     Some(ExternalArtist {
@@ -1130,7 +1200,7 @@ fn extract_secondary_track_meta(item: &Value) -> (String, u64) {
         let has_artist_endpoint = run
             .pointer("/navigationEndpoint/browseEndpoint/browseId")
             .and_then(|v| v.as_str())
-            .is_some_and(|id| id.starts_with("UC"));
+            .is_some_and(|id| id.starts_with("UC") || id.starts_with("MPLAUC"));
         let is_fallback_artist = artists.is_empty()
             && !matches!(trimmed, "Song" | "Video" | "Песня" | "Видео" | "Episode")
             && !trimmed.ends_with("plays")
@@ -1149,13 +1219,22 @@ fn parse_duration_ms(text: &str) -> Option<u64> {
         [m, s] => {
             let mins = m.parse::<u64>().ok()?;
             let secs = s.parse::<u64>().ok()?;
-            Some((mins * 60 + secs) * 1000)
+            if secs >= 60 {
+                return None;
+            }
+            mins.checked_mul(60)?.checked_add(secs)?.checked_mul(1000)
         }
         [h, m, s] => {
             let hrs = h.parse::<u64>().ok()?;
             let mins = m.parse::<u64>().ok()?;
             let secs = s.parse::<u64>().ok()?;
-            Some((hrs * 3600 + mins * 60 + secs) * 1000)
+            if mins >= 60 || secs >= 60 {
+                return None;
+            }
+            hrs.checked_mul(3600)?
+                .checked_add(mins.checked_mul(60)?)?
+                .checked_add(secs)?
+                .checked_mul(1000)
         }
         _ => None,
     }
@@ -1216,7 +1295,8 @@ fn extract_track_embedded_artists(raw: &Value) -> Vec<ExternalArtist> {
             else {
                 continue;
             };
-            if !browse_id.starts_with("UC") {
+            let normalized_id = browse_id.strip_prefix("MPLA").unwrap_or(browse_id);
+            if !normalized_id.starts_with("UC") {
                 continue;
             }
             let Some(name) = run.get("text").and_then(|v| v.as_str()).map(str::trim) else {
@@ -1227,7 +1307,7 @@ fn extract_track_embedded_artists(raw: &Value) -> Vec<ExternalArtist> {
             }
             out.push(ExternalArtist {
                 provider: ProviderId::Ytmusic,
-                external_id: browse_id.to_owned(),
+                external_id: normalized_id.to_owned(),
                 name: name.to_owned(),
                 avatar_url: None,
                 sample_titles: Vec::new(),
@@ -1299,6 +1379,7 @@ fn append_or_replace_query_range(url: &str, start: u64, end: u64) -> Result<reqw
 struct YtmPlayabilityStatus {
     status: Option<String>,
     reason: Option<String>,
+    playable_in_embed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

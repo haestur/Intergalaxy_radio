@@ -1,4 +1,7 @@
 import { createSignal, For, Show, type Component } from "solid-js";
+import { extractAppErrorMessage } from "../api/tauri";
+import type { ProviderId } from "../api/types";
+import { GlassSurface } from "../components/GlassSurface";
 import { ProviderBadge } from "../components/ProviderBadge";
 import {
   createHybridPlaylist,
@@ -10,6 +13,7 @@ import {
   selectPlaylist,
 } from "../stores/libraryStore";
 import { playerState, playTracks, selectTrackSource } from "../stores/playerStore";
+import { hapticSuccess, hapticTap } from "../utils/haptics";
 
 export const PlaylistsPage: Component = () => {
   const [title, setTitle] = createSignal("");
@@ -22,6 +26,14 @@ export const PlaylistsPage: Component = () => {
     libraryState.playlists.find((p) => p.id === libraryState.selectedPlaylistId) ??
     null;
 
+  const buildPerTrackPreferences = (): Record<string, ProviderId> => {
+    const map: Record<string, ProviderId> = {};
+    for (const entry of libraryState.playlistItems) {
+      map[entry.track.id] = entry.preferredProvider;
+    }
+    return map;
+  };
+
   const handleCreate = async (event: SubmitEvent) => {
     event.preventDefault();
     const clean = title().trim();
@@ -32,11 +44,10 @@ export const PlaylistsPage: Component = () => {
     setError(null);
     try {
       await createHybridPlaylist(clean, null);
+      hapticSuccess();
       setTitle("");
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Не удалось создать плейлист",
-      );
+      setError(extractAppErrorMessage(err, "Не удалось создать плейлист"));
     }
   };
 
@@ -50,12 +61,11 @@ export const PlaylistsPage: Component = () => {
     setError(null);
     try {
       await importPlaylistJson(raw);
+      hapticSuccess();
       setImportJsonText("");
       setShowImport(false);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Не удалось импортировать JSON",
-      );
+      setError(extractAppErrorMessage(err, "Не удалось импортировать JSON"));
     }
   };
 
@@ -64,9 +74,10 @@ export const PlaylistsPage: Component = () => {
     try {
       const json = await exportPlaylistJson(playlistId);
       setExportedJson(json);
+      hapticTap();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Не удалось экспортировать плейлист",
+        extractAppErrorMessage(err, "Не удалось экспортировать плейлист"),
       );
     }
   };
@@ -75,17 +86,20 @@ export const PlaylistsPage: Component = () => {
     <section class="flex flex-col gap-5">
       <header class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 class="text-xl font-semibold text-text-primary">
+          <h1 class="chrome-text estate-heading text-2xl font-bold tracking-tight">
             Гибридные плейлисты
           </h1>
-          <p class="text-sm text-text-secondary">
+          <p class="chrome-text-muted text-sm">
             Сквозные плейлисты с треками из разных платформ и автоматическим фоллбэком
           </p>
         </div>
         <button
           type="button"
-          onClick={() => setShowImport((prev) => !prev)}
-          class="min-h-11 rounded-lg border border-border-subtle bg-bg-surface px-3.5 text-xs font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+          onClick={() => {
+            hapticTap();
+            setShowImport((prev) => !prev);
+          }}
+          class="glass-lightweight min-h-11 rounded-[16px] border border-border-subtle px-4 text-xs font-medium text-text-primary transition-colors hover:bg-bg-hover/60"
         >
           {showImport() ? "Скрыть импорт" : "Импорт JSON"}
         </button>
@@ -102,86 +116,96 @@ export const PlaylistsPage: Component = () => {
           value={title()}
           onInput={(e) => setTitle(e.currentTarget.value)}
           placeholder="Название нового гибридного плейлиста..."
-          class="min-h-11 flex-1 rounded-lg border border-border-subtle bg-bg-surface px-3.5 text-sm text-text-primary placeholder:text-text-secondary focus:border-accent-primary focus:outline-none"
+          class="glass-lightweight min-h-12 flex-1 rounded-[18px] border border-border-subtle px-4 text-sm text-text-primary placeholder:text-text-secondary focus:border-accent-sky focus:outline-none"
         />
         <button
           type="submit"
-          class="min-h-11 rounded-lg bg-accent-primary px-4 text-sm font-medium text-white transition-opacity hover:opacity-90"
+          class="glass-fab min-h-12 rounded-[18px] px-5 text-sm font-semibold transition-all"
         >
           Создать плейлист
         </button>
       </form>
 
       <Show when={showImport()}>
-        <form
-          onSubmit={(e) => {
-            void handleImport(e);
-          }}
-          class="flex flex-col gap-2 rounded-xl border border-border-subtle bg-bg-surface p-3.5"
-        >
-          <textarea
-            rows={4}
-            value={importJsonText()}
-            onInput={(e) => setImportJsonText(e.currentTarget.value)}
-            placeholder='{"version":1,"title":"Мой микс","items":[...]}'
-            class="rounded-lg border border-border-subtle bg-bg-base p-2.5 font-mono text-xs text-text-primary placeholder:text-text-secondary focus:border-accent-primary focus:outline-none"
-          />
-          <div class="flex justify-end gap-2">
-            <button
-              type="submit"
-              class="min-h-10 rounded-lg bg-accent-primary px-4 text-xs font-semibold text-white hover:opacity-90"
-            >
-              Загрузить плейлист
-            </button>
-          </div>
-        </form>
+        <GlassSurface class="rounded-[22px] p-4">
+          <form
+            onSubmit={(e) => {
+              void handleImport(e);
+            }}
+            class="flex flex-col gap-2.5"
+          >
+            <textarea
+              rows={4}
+              value={importJsonText()}
+              onInput={(e) => setImportJsonText(e.currentTarget.value)}
+              placeholder='{"version":1,"title":"Мой микс","items":[...]}'
+              class="rounded-[14px] border border-border-subtle bg-bg-base/60 p-3 font-mono text-xs text-text-primary placeholder:text-text-secondary focus:border-accent-sky focus:outline-none"
+            />
+            <div class="flex justify-end gap-2">
+              <button
+                type="submit"
+                class="glass-fab min-h-10 rounded-[14px] px-4 text-xs font-semibold"
+              >
+                Загрузить плейлист
+              </button>
+            </div>
+          </form>
+        </GlassSurface>
       </Show>
 
       <Show when={error()}>
-        {(msg) => <p class="text-xs text-rose-400">{msg()}</p>}
+        {(msg) => (
+          <div class="rounded-[16px] border border-rose-400/45 bg-rose-500/15 px-4 py-2.5 text-xs text-rose-100">
+            {msg()}
+          </div>
+        )}
       </Show>
 
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <For
           each={libraryState.playlists}
           fallback={
-            <div class="col-span-full rounded-xl border border-border-subtle bg-bg-surface px-4 py-10 text-center text-sm text-text-secondary">
+            <GlassSurface class="col-span-full rounded-[24px] px-5 py-10 text-center text-sm text-text-secondary">
               Создайте первый гибридный плейлист выше и добавьте треки из поиска или медиатеки.
-            </div>
+            </GlassSurface>
           }
         >
           {(playlist) => {
             const isSelected = () =>
               libraryState.selectedPlaylistId === playlist.id;
             return (
-              <button
-                type="button"
-                onClick={() => {
-                  setExportedJson(null);
-                  void selectPlaylist(playlist.id);
-                }}
-                class={`flex flex-col justify-between gap-2 rounded-xl border p-4 text-left transition-colors ${
-                  isSelected()
-                    ? "border-accent-primary/60 bg-accent-primary/10"
-                    : "border-border-subtle bg-bg-surface hover:bg-bg-hover"
+              <GlassSurface
+                interactive
+                class={`rounded-[24px] transition-all ${
+                  isSelected() ? "ring-2 ring-accent-sky/70" : ""
                 }`}
               >
-                <div class="min-w-0">
-                  <h2 class="truncate text-base font-medium text-text-primary">
-                    {playlist.title}
-                  </h2>
-                  <Show when={playlist.description}>
-                    {(desc) => (
-                      <p class="mt-1 line-clamp-2 text-xs text-text-secondary">
-                        {desc()}
-                      </p>
-                    )}
-                  </Show>
-                </div>
-                <div class="font-mono text-xs text-text-secondary">
-                  {playlist.itemCount} треков
-                </div>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hapticTap();
+                    setExportedJson(null);
+                    void selectPlaylist(playlist.id);
+                  }}
+                  class="flex h-full w-full flex-col justify-between gap-3 p-5 text-left"
+                >
+                  <div class="min-w-0">
+                    <h2 class="estate-card-title truncate font-semibold text-text-primary">
+                      {playlist.title}
+                    </h2>
+                    <Show when={playlist.description}>
+                      {(desc) => (
+                        <p class="estate-card-subtitle mt-1 line-clamp-2 text-text-secondary">
+                          {desc()}
+                        </p>
+                      )}
+                    </Show>
+                  </div>
+                  <div class="font-mono text-xs text-accent-sky">
+                    {playlist.itemCount} треков
+                  </div>
+                </button>
+              </GlassSurface>
             );
           }}
         </For>
@@ -189,14 +213,14 @@ export const PlaylistsPage: Component = () => {
 
       <Show when={selectedPlaylist()}>
         {(active) => (
-          <div class="flex flex-col gap-3 rounded-xl border border-border-subtle bg-bg-surface p-4">
-            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3">
+          <GlassSurface class="flex flex-col gap-3 rounded-[26px] p-5">
+            <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-3.5">
               <div>
-                <h2 class="text-base font-semibold text-text-primary">
+                <h2 class="estate-heading text-lg font-semibold text-text-primary">
                   {active().title}
                 </h2>
                 <p class="text-xs text-text-secondary">
-                  Порядок воспроизведения и доступные источники для фоллбэка
+                  Каждый трек запускается с выбранного сервиса, а при сбое срабатывает авто-фоллбэк
                 </p>
               </div>
               <div class="flex items-center gap-2">
@@ -204,6 +228,7 @@ export const PlaylistsPage: Component = () => {
                   type="button"
                   disabled={libraryState.playlistItems.length === 0}
                   onClick={() => {
+                    hapticTap();
                     const items = libraryState.playlistItems;
                     const first = items[0];
                     if (!first) return;
@@ -211,9 +236,10 @@ export const PlaylistsPage: Component = () => {
                       items.map((item) => item.track),
                       0,
                       first.preferredProvider,
+                      buildPerTrackPreferences(),
                     );
                   }}
-                  class="min-h-10 rounded-lg bg-accent-primary px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-40"
+                  class="glass-fab min-h-10 rounded-[16px] px-4 text-xs font-semibold disabled:opacity-40"
                 >
                   Играть плейлист
                 </button>
@@ -222,7 +248,7 @@ export const PlaylistsPage: Component = () => {
                   onClick={() => {
                     void handleExport(active().id);
                   }}
-                  class="min-h-10 rounded-lg border border-border-subtle bg-bg-base px-3 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                  class="min-h-10 rounded-[14px] border border-border-subtle bg-bg-surface/50 px-3 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary"
                 >
                   Экспорт JSON
                 </button>
@@ -231,7 +257,7 @@ export const PlaylistsPage: Component = () => {
 
             <Show when={exportedJson()}>
               {(raw) => (
-                <div class="flex flex-col gap-2 rounded-lg border border-border-subtle bg-bg-base p-3">
+                <div class="flex flex-col gap-2 rounded-[18px] border border-border-subtle bg-bg-base/60 p-3">
                   <div class="flex items-center justify-between">
                     <span class="text-xs font-medium text-text-secondary">
                       JSON плейлиста (можно скопировать для переноса)
@@ -248,7 +274,7 @@ export const PlaylistsPage: Component = () => {
                     readOnly
                     rows={5}
                     value={raw()}
-                    class="rounded border border-border-subtle bg-bg-surface p-2 font-mono text-[11px] text-text-primary"
+                    class="rounded-[12px] border border-border-subtle bg-bg-surface/60 p-2 font-mono text-[11px] text-text-primary"
                   />
                 </div>
               )}
@@ -257,15 +283,15 @@ export const PlaylistsPage: Component = () => {
             <Show
               when={libraryState.playlistItems.length > 0}
               fallback={
-                <p class="py-6 text-center text-xs text-text-secondary">
+                <p class="py-8 text-center text-xs text-text-secondary">
                   Плейлист пока пуст. Откройте «Поиск» или «Медиатека» и выберите «+ Плейлист» напротив нужных треков.
                 </p>
               }
             >
-              <div class="divide-y divide-border-subtle">
+              <div class="divide-y divide-border-subtle/70">
                 <For each={libraryState.playlistItems}>
                   {(item, index) => (
-                    <div class="flex flex-wrap items-center justify-between gap-3 py-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-3 py-3">
                       <div class="flex min-w-0 flex-1 items-center gap-3">
                         <span class="w-6 shrink-0 font-mono text-xs text-text-secondary">
                           {index() + 1}.
@@ -273,17 +299,19 @@ export const PlaylistsPage: Component = () => {
                         <button
                           type="button"
                           onClick={() => {
+                            hapticTap();
                             const items = libraryState.playlistItems;
                             void playTracks(
                               items.map((entry) => entry.track),
                               index(),
                               item.preferredProvider,
+                              buildPerTrackPreferences(),
                             );
                           }}
                           class="min-w-0 flex-1 text-left"
                         >
                           <div
-                            class={`truncate text-sm font-medium ${
+                            class={`estate-card-title truncate font-medium ${
                               playerState.currentTrack?.id === item.track.id
                                 ? "text-accent-sky"
                                 : "text-text-primary hover:text-accent-sky"
@@ -291,7 +319,7 @@ export const PlaylistsPage: Component = () => {
                           >
                             {item.track.title}
                           </div>
-                          <div class="truncate text-xs text-text-secondary">
+                          <div class="estate-card-subtitle truncate text-text-secondary">
                             {item.track.artistNames}
                           </div>
                         </button>
@@ -317,6 +345,7 @@ export const PlaylistsPage: Component = () => {
                                     items.map((entry) => entry.track),
                                     index(),
                                     provider,
+                                    buildPerTrackPreferences(),
                                   );
                                 }
                               }}
@@ -330,13 +359,14 @@ export const PlaylistsPage: Component = () => {
                           type="button"
                           disabled={index() === 0}
                           onClick={() => {
+                            hapticTap();
                             void reorderPlaylistItem(
                               active().id,
                               item.id,
                               Math.max(0, index() - 1),
                             );
                           }}
-                          class="min-h-9 rounded border border-border-subtle bg-bg-base px-2 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40"
+                          class="min-h-9 rounded-[10px] border border-border-subtle bg-bg-surface/50 px-2.5 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40"
                         >
                           ↑
                         </button>
@@ -346,22 +376,24 @@ export const PlaylistsPage: Component = () => {
                             index() === libraryState.playlistItems.length - 1
                           }
                           onClick={() => {
+                            hapticTap();
                             void reorderPlaylistItem(
                               active().id,
                               item.id,
                               index() + 1,
                             );
                           }}
-                          class="min-h-9 rounded border border-border-subtle bg-bg-base px-2 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40"
+                          class="min-h-9 rounded-[10px] border border-border-subtle bg-bg-surface/50 px-2.5 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40"
                         >
                           ↓
                         </button>
                         <button
                           type="button"
                           onClick={() => {
+                            hapticTap();
                             void removePlaylistItem(active().id, item.id);
                           }}
-                          class="min-h-9 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 text-xs text-rose-300 hover:bg-rose-500/20"
+                          class="min-h-9 rounded-[10px] border border-rose-400/40 bg-rose-500/12 px-2.5 text-xs text-rose-200 hover:bg-rose-500/20"
                         >
                           Удалить
                         </button>
@@ -371,7 +403,7 @@ export const PlaylistsPage: Component = () => {
                 </For>
               </div>
             </Show>
-          </div>
+          </GlassSurface>
         )}
       </Show>
     </section>

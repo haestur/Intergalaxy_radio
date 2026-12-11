@@ -1,5 +1,7 @@
 //! Shared HTTP and credential helpers for streaming provider adapters.
 
+use std::time::Duration;
+
 use reqwest::header::RETRY_AFTER;
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -9,10 +11,12 @@ use crate::crypto::{load_credentials, SecretStore, StoredCredentials};
 use crate::error::ProviderError;
 use crate::models::ProviderId;
 
-/// Builds a standard `reqwest::Client` configured for `rustls` TLS.
+/// Builds a standard `reqwest::Client` configured for `rustls` TLS with bounded timeouts.
 pub(crate) fn build_http_client() -> Result<Client, ProviderError> {
     Client::builder()
         .user_agent("IntergalacticRadio/0.1")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(25))
         .build()
         .map_err(ProviderError::Network)
 }
@@ -85,8 +89,24 @@ pub(crate) async fn ensure_success(
         return Ok(response);
     }
 
-    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+    if status == StatusCode::UNAUTHORIZED {
         return Err(ProviderError::AuthExpired { provider });
+    }
+
+    if status == StatusCode::FORBIDDEN {
+        let body = response.text().await.unwrap_or_default();
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("invalid_token")
+            || lower.contains("token expired")
+            || lower.contains("not authenticated")
+            || lower.contains("unauthenticated")
+        {
+            return Err(ProviderError::AuthExpired { provider });
+        }
+        return Err(ProviderError::StreamUnavailable {
+            provider,
+            reason: "HTTP 403 Forbidden".to_owned(),
+        });
     }
 
     if status == StatusCode::TOO_MANY_REQUESTS {

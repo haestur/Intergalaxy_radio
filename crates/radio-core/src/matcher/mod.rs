@@ -23,10 +23,11 @@ pub const MIN_ARTIST_EXACT_SIMILARITY: f64 = 0.95;
 
 const PAREN_NOISE_KEYWORDS: &[&str] = &[
     "feat",
-    "ft.",
-    "ft ",
+    "ft",
     "featuring",
     "remaster",
+    "remastered",
+    "remastering",
     "radio edit",
     "original mix",
     "explicit",
@@ -41,6 +42,8 @@ const PAREN_NOISE_KEYWORDS: &[&str] = &[
 
 const DASH_NOISE_KEYWORDS: &[&str] = &[
     "remaster",
+    "remastered",
+    "remastering",
     "radio edit",
     "original mix",
     "explicit",
@@ -57,7 +60,7 @@ const DASH_NOISE_KEYWORDS: &[&str] = &[
 /// punctuation and whitespace.
 #[must_use]
 pub fn normalize_label(input: &str) -> String {
-    let lower = input.trim().to_lowercase();
+    let lower = input.trim().to_lowercase().replace('ё', "е");
     let stripped_parens = strip_service_brackets(&lower);
     let stripped_dash = strip_trailing_dash_suffix(&stripped_parens);
     let stripped_feat = strip_inline_feat(&stripped_dash);
@@ -215,7 +218,10 @@ pub fn tracks_match(a: &ExternalTrack, b: &ExternalTrack) -> bool {
         return isrc_a == isrc_b;
     }
 
-    if a.duration_ms.abs_diff(b.duration_ms) > MAX_DURATION_DIFF_MS {
+    if a.duration_ms > 0
+        && b.duration_ms > 0
+        && a.duration_ms.abs_diff(b.duration_ms) > MAX_DURATION_DIFF_MS
+    {
         return false;
     }
 
@@ -277,12 +283,25 @@ pub fn artists_match(a: &ExternalArtist, b: &ExternalArtist) -> bool {
         return true;
     }
 
-    let b_norm: Vec<String> = b.sample_titles.iter().map(|t| normalize_label(t)).collect();
+    let b_norm: Vec<(String, String)> = b
+        .sample_titles
+        .iter()
+        .map(|t| {
+            let n = normalize_label(t);
+            let tr = transliterate_cyrillic(&n);
+            (n, tr)
+        })
+        .collect();
     a.sample_titles.iter().any(|title_a| {
         let na = normalize_label(title_a);
-        b_norm
-            .iter()
-            .any(|nb| !na.is_empty() && jaro_winkler(&na, nb) >= MIN_TITLE_SIMILARITY)
+        if na.is_empty() {
+            return false;
+        }
+        let tra = transliterate_cyrillic(&na);
+        b_norm.iter().any(|(nb, trb)| {
+            !nb.is_empty()
+                && jaro_winkler(&na, nb).max(jaro_winkler(&tra, trb)) >= MIN_TITLE_SIMILARITY
+        })
     })
 }
 
@@ -299,9 +318,17 @@ pub fn deduplicate_tracks(external_tracks: Vec<ExternalTrack>) -> Vec<CanonicalT
             is_available: true,
         };
 
-        if let Some((_, canonical)) = groups.iter_mut().find(|(rep, _)| tracks_match(rep, &ext)) {
+        if let Some((rep, canonical)) = groups.iter_mut().find(|(rep, _)| tracks_match(rep, &ext)) {
             if canonical.isrc.is_none() {
-                canonical.isrc = normalize_isrc(ext.isrc.as_deref());
+                let norm = normalize_isrc(ext.isrc.as_deref());
+                if norm.is_some() {
+                    rep.isrc = norm.clone();
+                    canonical.isrc = norm;
+                }
+            }
+            if canonical.duration_ms == 0 && ext.duration_ms > 0 {
+                rep.duration_ms = ext.duration_ms;
+                canonical.duration_ms = ext.duration_ms;
             }
             if canonical.cover_url.is_none() {
                 canonical.cover_url = ext.cover_url;
@@ -346,9 +373,15 @@ pub fn deduplicate_artists(external_artists: Vec<ExternalArtist>) -> Vec<Canonic
             sync_status: ArtistSyncStatus::Synced,
         };
 
-        if let Some((_, canonical)) = groups.iter_mut().find(|(rep, _)| artists_match(rep, &ext)) {
+        if let Some((rep, canonical)) = groups.iter_mut().find(|(rep, _)| artists_match(rep, &ext))
+        {
             if canonical.avatar_url.is_none() {
                 canonical.avatar_url = ext.avatar_url;
+            }
+            for title in ext.sample_titles {
+                if !rep.sample_titles.contains(&title) {
+                    rep.sample_titles.push(title);
+                }
             }
             let already_has = canonical
                 .sources
@@ -385,6 +418,44 @@ fn primary_artist_segment(artist_names: &str) -> &str {
         .unwrap_or(artist_names)
 }
 
+fn contains_whole_phrase(haystack: &str, phrase: &str) -> bool {
+    let normalized_haystack: String = haystack
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let padded_h = format!(
+        " {} ",
+        normalized_haystack
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let normalized_phrase: String = phrase
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let padded_p = format!(
+        " {} ",
+        normalized_phrase
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    padded_h.contains(&padded_p)
+}
+
 fn strip_service_brackets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
@@ -396,7 +467,9 @@ fn strip_service_brackets(input: &str) -> String {
             let close = if open == '(' { ')' } else { ']' };
             if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
                 let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                let is_noise = PAREN_NOISE_KEYWORDS.iter().any(|kw| inner.contains(kw));
+                let is_noise = PAREN_NOISE_KEYWORDS
+                    .iter()
+                    .any(|kw| contains_whole_phrase(&inner, kw));
                 if is_noise {
                     i = i + 1 + rel_end + 1;
                     continue;

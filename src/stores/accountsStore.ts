@@ -135,6 +135,10 @@ export async function disconnectAccount(provider: ProviderId): Promise<void> {
     setAccountsState("expiredProviders", (prev) =>
       prev.filter((p) => p !== provider),
     );
+    setAccountsState("diagnostics", provider, undefined);
+    if (accountsState.preferredProvider === provider) {
+      setAccountsState("preferredProvider", null);
+    }
   } catch (err) {
     setAccountsState("error", extractErrorMessage(err));
   } finally {
@@ -166,11 +170,12 @@ export async function runProviderDiagnostic(
 }
 
 function extractErrorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
+  if (typeof err === "string" && err.trim().length > 0) return err;
   if (typeof err === "object" && err !== null && "message" in err) {
     const msg = (err as { message: unknown }).message;
-    if (typeof msg === "string") return msg;
+    if (typeof msg === "string" && msg.trim().length > 0) return msg;
   }
+  if (err instanceof Error && err.message.trim().length > 0) return err.message;
   return "Не удалось обновить подключение";
 }
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Configures generated Tauri v2 Android project for background media playback."""
+"""Configures generated Tauri v2 Android project for background media playback,
+scoped localhost cleartext traffic, edge-to-edge display, and external browser auth."""
 
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
@@ -10,6 +12,7 @@ ET.register_namespace("android", ANDROID_NS)
 ET.register_namespace("tools", TOOLS_NS)
 
 MANIFEST_PATH = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+RES_XML_DIR = Path("src-tauri/gen/android/app/src/main/res/xml")
 JAVA_ROOT = Path("src-tauri/gen/android/app/src/main/java/org/intergalactic/radio")
 
 PERMISSIONS = [
@@ -19,6 +22,16 @@ PERMISSIONS = [
     "android.permission.WAKE_LOCK",
     "android.permission.POST_NOTIFICATIONS",
 ]
+
+NETWORK_SECURITY_CONFIG_XML = """<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
+"""
 
 SERVICE_KT = """package org.intergalactic.radio
 
@@ -38,12 +51,14 @@ import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class RadioMediaService : Service() {
     companion object {
@@ -64,8 +79,10 @@ class RadioMediaService : Service() {
         private val lock = Any()
         private var mediaPlayer: MediaPlayer? = null
         private var isPrepared = false
+        private var desiredPlaying = false
         private var currentVolume = 1.0f
         private val trackCompleted = AtomicBoolean(false)
+        private val lastError = AtomicReference<String?>(null)
         private val pendingActions = ConcurrentLinkedQueue<Int>()
         private val pendingSeekMs = AtomicLong(-1L)
 
@@ -90,10 +107,24 @@ class RadioMediaService : Service() {
         }
 
         @JvmStatic
+        fun openExternalUrl(url: String): Boolean {
+            val ctx = appContext ?: return false
+            return try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(intent)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JvmStatic
         fun playUrl(url: String, volume: Float): Boolean {
             val ctx = appContext ?: return false
             currentVolume = volume.coerceIn(0f, 1f)
             trackCompleted.set(false)
+            lastError.set(null)
             ensureServiceStarted(ctx)
             synchronized(lock) {
                 try {
@@ -105,6 +136,7 @@ class RadioMediaService : Service() {
                         it.release()
                     }
                     isPrepared = false
+                    desiredPlaying = true
                     val player = MediaPlayer()
                     player.setAudioAttributes(
                         AudioAttributes.Builder()
@@ -120,9 +152,13 @@ class RadioMediaService : Service() {
                             if (mediaPlayer === mp) {
                                 isPrepared = true
                                 mp.setVolume(currentVolume, currentVolume)
-                                mp.start()
-                                metaIsPlaying = true
-                                instance?.requestAudioFocusAndStart()
+                                if (desiredPlaying) {
+                                    mp.start()
+                                    metaIsPlaying = true
+                                    instance?.requestAudioFocusAndStart()
+                                } else {
+                                    metaIsPlaying = false
+                                }
                                 instance?.refreshNotification()
                             }
                         }
@@ -131,17 +167,21 @@ class RadioMediaService : Service() {
                         synchronized(lock) {
                             if (mediaPlayer === mp) {
                                 isPrepared = false
+                                desiredPlaying = false
                                 metaIsPlaying = false
                                 trackCompleted.set(true)
                                 instance?.refreshNotification()
                             }
                         }
                     }
-                    player.setOnErrorListener { mp, _, _ ->
+                    player.setOnErrorListener { mp, what, extra ->
                         synchronized(lock) {
                             if (mediaPlayer === mp) {
                                 isPrepared = false
+                                desiredPlaying = false
                                 metaIsPlaying = false
+                                lastError.set("MediaPlayer error what=$what extra=$extra")
+                                instance?.refreshNotification()
                             }
                         }
                         true
@@ -149,7 +189,8 @@ class RadioMediaService : Service() {
                     mediaPlayer = player
                     player.prepareAsync()
                     return true
-                } catch (_: Exception) {
+                } catch (err: Exception) {
+                    lastError.set("MediaPlayer setup failed: ${err.message}")
                     return false
                 }
             }
@@ -158,6 +199,7 @@ class RadioMediaService : Service() {
         @JvmStatic
         fun pausePlayback() {
             synchronized(lock) {
+                desiredPlaying = false
                 val mp = mediaPlayer
                 if (mp != null && isPrepared && mp.isPlaying) {
                     mp.pause()
@@ -170,6 +212,7 @@ class RadioMediaService : Service() {
         @JvmStatic
         fun resumePlayback() {
             synchronized(lock) {
+                desiredPlaying = true
                 val mp = mediaPlayer
                 if (mp != null && isPrepared && !mp.isPlaying) {
                     instance?.requestAudioFocusAndStart()
@@ -185,12 +228,12 @@ class RadioMediaService : Service() {
             synchronized(lock) {
                 val mp = mediaPlayer
                 if (mp != null && isPrepared) {
-                    val safe = posMs.coerceAtLeast(0L).toInt()
+                    val safe = posMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                     mp.seekTo(safe)
                     metaPosMs = safe.toLong()
                 }
             }
-            instance?.refreshNotification()
+            instance?.updateSessionMetadataAndState()
         }
 
         @JvmStatic
@@ -206,6 +249,7 @@ class RadioMediaService : Service() {
         fun stopPlayback() {
             synchronized(lock) {
                 isPrepared = false
+                desiredPlaying = false
                 metaIsPlaying = false
                 mediaPlayer?.let {
                     try {
@@ -216,7 +260,7 @@ class RadioMediaService : Service() {
                 }
                 mediaPlayer = null
             }
-            instance?.refreshNotification()
+            instance?.stopServiceForeground()
         }
 
         @JvmStatic
@@ -236,6 +280,9 @@ class RadioMediaService : Service() {
         fun consumeCompleted(): Boolean = trackCompleted.getAndSet(false)
 
         @JvmStatic
+        fun consumeError(): String = lastError.getAndSet(null) ?: ""
+
+        @JvmStatic
         fun pollPendingAction(): Int = pendingActions.poll() ?: 0
 
         @JvmStatic
@@ -249,7 +296,10 @@ class RadioMediaService : Service() {
             isPlaying: Boolean,
             posMs: Long
         ) {
-            metaTitle = if (title.isBlank()) "Межгалактическое радио" else title
+            val nextTitle = if (title.isBlank()) "Межгалактическое радио" else title
+            val notifChanged =
+                nextTitle != metaTitle || artist != metaArtist || isPlaying != metaIsPlaying
+            metaTitle = nextTitle
             metaArtist = artist
             metaDurationMs = durationMs.coerceAtLeast(0L)
             metaIsPlaying = isPlaying
@@ -259,7 +309,11 @@ class RadioMediaService : Service() {
                     ensureServiceStarted(ctx)
                 }
             }
-            instance?.refreshNotification()
+            if (notifChanged) {
+                instance?.refreshNotification()
+            } else {
+                instance?.updateSessionMetadataAndState()
+            }
         }
 
         private fun ensureServiceStarted(ctx: Context) {
@@ -301,7 +355,15 @@ class RadioMediaService : Service() {
         createNotificationChannel()
         initMediaSession()
         try {
-            registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(
+                    noisyReceiver,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    Context.RECEIVER_NOT_EXPORTED
+                )
+            } else {
+                registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+            }
             noisyReceiverRegistered = true
         } catch (_: Throwable) {
         }
@@ -328,6 +390,19 @@ class RadioMediaService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        synchronized(lock) {
+            isPrepared = false
+            desiredPlaying = false
+            mediaPlayer?.let {
+                try {
+                    it.stop()
+                } catch (_: Exception) {
+                }
+                it.release()
+            }
+            mediaPlayer = null
+        }
+        abandonAudioFocus()
         if (noisyReceiverRegistered) {
             try {
                 unregisterReceiver(noisyReceiver)
@@ -339,6 +414,33 @@ class RadioMediaService : Service() {
         mediaSession = null
         instance = null
         super.onDestroy()
+    }
+
+    private fun stopServiceForeground() {
+        abandonAudioFocus()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(focusListener)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun initMediaSession() {
@@ -408,12 +510,14 @@ class RadioMediaService : Service() {
     private fun buildNotification(): Notification {
         updateSessionMetadataAndState()
         val openIntent = packageManager.getLaunchIntentForPackage(packageName)
-        val contentPi = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val contentPi = openIntent?.let {
+            PendingIntent.getActivity(
+                this,
+                0,
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
@@ -429,7 +533,6 @@ class RadioMediaService : Service() {
             .setSmallIcon(iconRes)
             .setContentTitle(metaTitle)
             .setContentText(if (metaArtist.isNotBlank()) metaArtist else "Межгалактическое радио")
-            .setContentIntent(contentPi)
             .setOngoing(metaIsPlaying)
             .addAction(
                 Notification.Action.Builder(
@@ -478,17 +581,21 @@ class RadioMediaService : Service() {
                     .setShowActionsInCompactView(0, 1, 2)
             )
 
+        if (contentPi != null) {
+            builder.setContentIntent(contentPi)
+        }
+
         return builder.build()
     }
 
     private fun actionPendingIntent(action: String, code: Int): PendingIntent {
         val intent = Intent(this, RadioMediaService::class.java).setAction(action)
-        return PendingIntent.getService(
-            this,
-            code,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(this, code, intent, flags)
+        } else {
+            PendingIntent.getService(this, code, intent, flags)
+        }
     }
 
     private fun updateSessionMetadataAndState() {
@@ -531,7 +638,15 @@ class RadioMediaService : Service() {
 """
 
 
+def write_network_security_config() -> None:
+    RES_XML_DIR.mkdir(parents=True, exist_ok=True)
+    (RES_XML_DIR / "network_security_config.xml").write_text(
+        NETWORK_SECURITY_CONFIG_XML, encoding="utf-8"
+    )
+
+
 def patch_manifest() -> None:
+    write_network_security_config()
     tree = ET.parse(MANIFEST_PATH)
     root = tree.getroot()
     existing_perms = {
@@ -546,7 +661,11 @@ def patch_manifest() -> None:
 
     app_el = root.find("application")
     if app_el is not None:
-        app_el.set(f"{{{ANDROID_NS}}}usesCleartextTraffic", "true")
+        app_el.attrib.pop(f"{{{ANDROID_NS}}}usesCleartextTraffic", None)
+        app_el.set(
+            f"{{{ANDROID_NS}}}networkSecurityConfig",
+            "@xml/network_security_config",
+        )
         services = {
             srv.attrib.get(f"{{{ANDROID_NS}}}name")
             for srv in app_el.findall("service")
@@ -572,39 +691,68 @@ def patch_main_activity() -> None:
     if "RadioMediaService.initAppContext" in content:
         return
 
-    init_snippet = [
-        "        try {",
-        "            RadioMediaService.initAppContext(applicationContext)",
-        "        } catch (_: Throwable) {",
-        "        }",
-    ]
+    init_snippet = (
+        "        try {\n"
+        "            RadioMediaService.initAppContext(applicationContext)\n"
+        "        } catch (_: Throwable) {\n"
+        "        }\n"
+    )
 
-    lines = content.splitlines()
-    out = []
-    inserted = False
     if "fun onCreate(" in content:
-        for line in lines:
-            out.append(line)
-            if not inserted and "super.onCreate(" in line:
-                out.extend(init_snippet)
-                inserted = True
-        if not inserted:
-            out = []
-            for line in lines:
-                out.append(line)
-                if not inserted and "fun onCreate(" in line:
-                    out.extend(init_snippet)
-                    inserted = True
-    else:
-        for line in lines:
-            out.append(line)
-            if not inserted and line.strip().startswith("class MainActivity"):
-                out.append("    override fun onCreate(savedInstanceState: android.os.Bundle?) {")
-                out.append("        super.onCreate(savedInstanceState)")
-                out.extend(init_snippet)
-                out.append("    }")
-                inserted = True
-    main_kt.write_text("\n".join(out) + "\n", encoding="utf-8")
+        if "super.onCreate(" in content:
+            patched = re.sub(
+                r"(super\.onCreate\([^\n]*\)\s*\n)",
+                r"\1" + init_snippet,
+                content,
+                count=1,
+            )
+        else:
+            patched = re.sub(
+                r"(fun onCreate\([^{]*\{\s*\n)",
+                r"\1" + init_snippet,
+                content,
+                count=1,
+            )
+        main_kt.write_text(patched, encoding="utf-8")
+        return
+
+    on_create_block = (
+        "    override fun onCreate(savedInstanceState: android.os.Bundle?) {\n"
+        "        super.onCreate(savedInstanceState)\n"
+        f"{init_snippet}"
+        "    }\n"
+    )
+
+    # Case 1: `class MainActivity : TauriActivity() {}` (empty braces on one line)
+    if re.search(r"class\s+MainActivity[^{]*\{\s*\}", content):
+        patched = re.sub(
+            r"(class\s+MainActivity[^{]*)\{\s*\}",
+            r"\1{\n" + on_create_block + "}",
+            content,
+            count=1,
+        )
+        main_kt.write_text(patched, encoding="utf-8")
+        return
+
+    # Case 2: `class MainActivity : TauriActivity() {` (multiline body)
+    if re.search(r"class\s+MainActivity[^{]*\{", content):
+        patched = re.sub(
+            r"(class\s+MainActivity[^{]*\{\s*\n?)",
+            r"\1" + on_create_block,
+            content,
+            count=1,
+        )
+        main_kt.write_text(patched, encoding="utf-8")
+        return
+
+    # Case 3: `class MainActivity : TauriActivity()` (no class body braces at all)
+    patched = re.sub(
+        r"(class\s+MainActivity[^\n]*)",
+        r"\1 {\n" + on_create_block + "}",
+        content,
+        count=1,
+    )
+    main_kt.write_text(patched, encoding="utf-8")
 
 
 if __name__ == "__main__":

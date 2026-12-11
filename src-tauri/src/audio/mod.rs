@@ -419,7 +419,7 @@ impl HybridAudioSink {
     /// Returns the local HTTP URL serving the YouTube IFrame WebPlayback bridge.
     pub fn yt_embed_base_url(&self) -> String {
         format!(
-            "http://localhost:{}/yt-player/{}",
+            "http://127.0.0.1:{}/yt-player/{}",
             self.proxy.port, self.proxy.token
         )
     }
@@ -1732,6 +1732,10 @@ async fn write_buffered_response(
         let (raw_start, raw_end) = spec.split_once('-').unwrap_or((spec, ""));
         let (start, end) = if raw_start.trim().is_empty() {
             let suffix = raw_end.trim().parse::<usize>().unwrap_or(0);
+            if suffix == 0 {
+                write_simple_response(socket, 416, "Range Not Satisfiable").await?;
+                return Ok(());
+            }
             let s = total.saturating_sub(suffix);
             (s, total - 1)
         } else {
@@ -2070,15 +2074,19 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
               player.playVideo();
               setTimeout(function () {
                 try {
-                  if (player && ready) {
+                  if (!player || !ready || !shouldPlay) return;
+                  const st2 = player.getPlayerState();
+                  if (st2 === 1 || st2 === 3) {
                     player.unMute();
                     player.setVolume(desiredVolume);
+                  } else {
+                    emit({ event: "autoplayBlocked", ytState: st2 });
                   }
                 } catch (_) {}
-              }, 180);
+              }, 900);
             }
           } catch (_) {}
-        }, 1200);
+        }, 1100);
       }
 
       function startTicker() {

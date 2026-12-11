@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { createStore } from "solid-js/store";
-import { tauriApi } from "../api/tauri";
+import { extractAppErrorMessage, tauriApi } from "../api/tauri";
 import type { CanonicalTrack, PlayerStateDto, ProviderId } from "../api/types";
 
 const initialState: PlayerStateDto = {
@@ -19,11 +19,15 @@ const initialState: PlayerStateDto = {
 
 const [playerState, setPlayerState] = createStore<PlayerStateDto>(initialState);
 const [playbackError, setPlaybackError] = createSignal<string | null>(null);
+const [ytNeedsInteraction, setYtNeedsInteraction] = createSignal(false);
 
 let audioEl: HTMLAudioElement | null = null;
 let loadedStreamUrl: string | null = null;
 let loadedPlaybackKey: string | null = null;
+let pendingAudioSeekSec: number | null = null;
 let lastProgressSyncMs = 0;
+let lastAppliedTrackKey: string | null = null;
+let lastReportedFailureKey: string | null = null;
 
 let ytIframe: HTMLIFrameElement | null = null;
 let ytOrigin: string | null = null;
@@ -38,16 +42,26 @@ let lastYtProgressSyncMs = 0;
 let latestDesiredYtState: PlayerStateDto | null = null;
 
 function extractErrorMessage(err: unknown): string {
-  if (err && typeof err === "object" && "message" in err) {
-    const msg = (err as { message?: unknown }).message;
-    if (typeof msg === "string" && msg.length > 0) {
-      return msg;
-    }
+  return extractAppErrorMessage(err, "Не удалось запустить воспроизведение");
+}
+
+function triggerRuntimeFallback(provider: ProviderId, reason: string): void {
+  const trackId = playerState.currentTrack?.id ?? "";
+  const failureKey = `${trackId}|${provider}`;
+  if (lastReportedFailureKey === failureKey) {
+    setPlaybackError(reason);
+    return;
   }
-  if (err instanceof Error) {
-    return err.message;
-  }
-  return "Не удалось запустить воспроизведение";
+  lastReportedFailureKey = failureKey;
+  stopOutputsBeforeSwitch();
+  void tauriApi
+    .reportPlaybackError(provider, reason)
+    .then((next) => {
+      applyPlayerEvent(next);
+    })
+    .catch((err) => {
+      setPlaybackError(`${reason} — ${extractErrorMessage(err)}`);
+    });
 }
 
 function getAudioElement(): HTMLAudioElement | null {
@@ -60,6 +74,18 @@ function getAudioElement(): HTMLAudioElement | null {
 
   const el = new Audio();
   el.preload = "auto";
+
+  el.addEventListener("loadedmetadata", () => {
+    if (pendingAudioSeekSec !== null && loadedStreamUrl) {
+      const target = pendingAudioSeekSec;
+      pendingAudioSeekSec = null;
+      try {
+        el.currentTime = target;
+      } catch {
+        // Ignore seek failure if stream is non-seekable.
+      }
+    }
+  });
 
   el.addEventListener("timeupdate", () => {
     if (!loadedStreamUrl) return;
@@ -86,20 +112,29 @@ function getAudioElement(): HTMLAudioElement | null {
   });
 
   el.addEventListener("error", () => {
-      const failedUrl = loadedStreamUrl;
-      if (!failedUrl || el.getAttribute("src") !== failedUrl) return;
-      const code = el.error?.code;
-      const suffix = code ? ` (код ${code})` : "";
-      const baseMsg = `Ошибка воспроизведения аудиопотока${suffix}`;
-      setPlaybackError(baseMsg);
-      void tauriApi
-        .getAudioDiagnostic()
-        .then((diag) => {
-          if (diag && loadedStreamUrl === failedUrl) {
-            setPlaybackError(`${baseMsg} [${diag}]`);
-          }
-        })
-        .catch(() => {});
+    const failedUrl = loadedStreamUrl;
+    if (!failedUrl || el.getAttribute("src") !== failedUrl) return;
+    const code = el.error?.code;
+    const suffix = code ? ` (код ${code})` : "";
+    const baseMsg = `Ошибка воспроизведения аудиопотока${suffix}`;
+    const activeProv = playerState.activeProvider;
+    const hasAltSource =
+      (playerState.currentTrack?.sources.filter((s) => s.isAvailable).length ?? 0) > 1;
+
+    if (activeProv && hasAltSource) {
+      triggerRuntimeFallback(activeProv, baseMsg);
+      return;
+    }
+
+    setPlaybackError(baseMsg);
+    void tauriApi
+      .getAudioDiagnostic()
+      .then((diag) => {
+        if (diag && loadedStreamUrl === failedUrl) {
+          setPlaybackError(`${baseMsg} [${diag}]`);
+        }
+      })
+      .catch(() => {});
   });
 
   audioEl = el;
@@ -149,13 +184,50 @@ function ensureYtMessageListener(): void {
       return;
     }
 
+    // Handle bridge load errors and autoplay blocks BEFORE checking `loadedYtKey`!
+    if (data.event === "error") {
+      const code =
+        typeof data.code === "number" && Number.isFinite(data.code)
+          ? data.code
+          : -1;
+      const reason = `YouTube WebPlayback: ${ytErrorDescription(code)}`;
+      setYtNeedsInteraction(false);
+      triggerRuntimeFallback("ytmusic", reason);
+      return;
+    }
+
+    if (data.event === "autoplayBlocked") {
+      setYtNeedsInteraction(true);
+      setPlaybackError(
+        "WebView заблокировал автозапуск YouTube — нажмите «Разблокировать звук» в плеере",
+      );
+      return;
+    }
+
     if (!loadedYtKey) return;
 
     if (data.event === "progress" || data.event === "state") {
+      const ytState =
+        typeof data.ytState === "number" && Number.isFinite(data.ytState)
+          ? data.ytState
+          : null;
+      if (ytState === 1) {
+        setYtNeedsInteraction(false);
+      }
+      // Ignore UNSTARTED (-1), BUFFERING (3), and CUED (5) when currentTime is 0
+      // so initial buffering does not clobber seek positions.
       const currentSec =
         typeof data.currentTime === "number" && Number.isFinite(data.currentTime)
           ? data.currentTime
           : 0;
+      if (
+        data.event === "state" &&
+        currentSec <= 0.1 &&
+        (ytState === -1 || ytState === 3 || ytState === 5)
+      ) {
+        return;
+      }
+
       const posMs = Math.max(0, Math.floor(currentSec * 1000));
       lastYtReportedPosMs = posMs;
       setPlayerState("positionMs", posMs);
@@ -175,21 +247,13 @@ function ensureYtMessageListener(): void {
       const finalMs = Math.max(0, Math.floor(durSec * 1000));
       loadedYtKey = null;
       lastYtStatus = null;
+      setYtNeedsInteraction(false);
       void tauriApi
         .reportPlayerProgress(finalMs, true)
         .then((next) => {
           applyPlayerEvent(next);
         })
         .catch(() => {});
-      return;
-    }
-
-    if (data.event === "error") {
-      const code =
-        typeof data.code === "number" && Number.isFinite(data.code)
-          ? data.code
-          : -1;
-      setPlaybackError(`Ошибка YouTube WebPlayback: ${ytErrorDescription(code)}`);
     }
   });
 }
@@ -251,12 +315,20 @@ function ensureYtIframe(baseUrl: string): HTMLIFrameElement | null {
 
 function stopYtWebPlayback(): void {
   latestDesiredYtState = null;
+  setYtNeedsInteraction(false);
   if (loadedYtKey !== null) {
     loadedYtKey = null;
     lastYtStatus = null;
     lastYtReportedPosMs = 0;
     sendYtCommand({ cmd: "stop" });
   }
+}
+
+export function unblockYtAudio(): void {
+  setYtNeedsInteraction(false);
+  setPlaybackError(null);
+  sendYtCommand({ cmd: "volume", volume: playerState.volume });
+  sendYtCommand({ cmd: "play" });
 }
 
 function syncYtWebPlayback(next: PlayerStateDto): void {
@@ -298,6 +370,7 @@ function syncYtWebPlayback(next: PlayerStateDto): void {
     lastYtVolume = next.volume;
     lastYtReportedPosMs = next.positionMs;
     lastYtProgressSyncMs = 0;
+    setYtNeedsInteraction(false);
     sendYtCommand({
       cmd: "load",
       videoId: wp.externalId,
@@ -335,6 +408,7 @@ function disposeAudioElement(): void {
   const el = audioEl;
   loadedStreamUrl = null;
   loadedPlaybackKey = null;
+  pendingAudioSeekSec = null;
   lastProgressSyncMs = 0;
   if (!el) return;
   el.pause();
@@ -368,7 +442,11 @@ function syncAudioElement(next: PlayerStateDto): void {
     loadedPlaybackKey = playbackKey;
     el.src = streamUrl;
     if (next.positionMs > 0) {
-      el.currentTime = next.positionMs / 1000;
+      if (el.readyState >= 1) {
+        el.currentTime = next.positionMs / 1000;
+      } else {
+        pendingAudioSeekSec = next.positionMs / 1000;
+      }
     }
     if (next.status === "playing" || next.status === "buffering") {
       void Promise.resolve(el.play()).catch(() => {});
@@ -377,7 +455,7 @@ function syncAudioElement(next: PlayerStateDto): void {
   }
 
   const currentPosMs = Math.floor(el.currentTime * 1000);
-  if (Math.abs(next.positionMs - currentPosMs) > 2000) {
+  if (Math.abs(next.positionMs - currentPosMs) > 2500 && el.readyState >= 1) {
     el.currentTime = next.positionMs / 1000;
   }
 
@@ -389,6 +467,16 @@ function syncAudioElement(next: PlayerStateDto): void {
 }
 
 export function applyPlayerEvent(next: PlayerStateDto): void {
+  const trackKey = `${next.currentTrack?.id ?? ""}|${next.activeProvider ?? ""}`;
+  if (trackKey !== lastAppliedTrackKey) {
+    lastAppliedTrackKey = trackKey;
+    lastReportedFailureKey = null;
+    setPlaybackError(null);
+    setYtNeedsInteraction(false);
+  } else if (next.status === "stopped") {
+    setYtNeedsInteraction(false);
+  }
+
   setPlayerState({
     ...next,
     queueTracks: next.queueTracks ?? [],
@@ -408,15 +496,18 @@ export async function playTracks(
   tracks: CanonicalTrack[],
   startIndex: number,
   preferredProvider: ProviderId | null = null,
+  perTrackPreferences: Record<string, ProviderId> | null = null,
 ): Promise<void> {
   if (tracks.length === 0) return;
   setPlaybackError(null);
+  lastReportedFailureKey = null;
   stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.playTracks(
       tracks,
       startIndex,
       preferredProvider,
+      perTrackPreferences,
     );
     applyPlayerEvent(next);
   } catch (err) {
@@ -431,6 +522,7 @@ export async function playQueue(
 ): Promise<void> {
   if (trackIds.length === 0) return;
   setPlaybackError(null);
+  lastReportedFailureKey = null;
   stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.playQueue(
@@ -449,6 +541,7 @@ export async function selectTrackSource(
   provider: ProviderId,
 ): Promise<void> {
   setPlaybackError(null);
+  lastReportedFailureKey = null;
   stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.selectPlayerSource(trackId, provider);
@@ -470,6 +563,7 @@ export async function togglePause(): Promise<void> {
 
 export async function nextTrack(): Promise<void> {
   setPlaybackError(null);
+  lastReportedFailureKey = null;
   stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.nextPlayerTrack();
@@ -481,6 +575,7 @@ export async function nextTrack(): Promise<void> {
 
 export async function previousTrack(): Promise<void> {
   setPlaybackError(null);
+  lastReportedFailureKey = null;
   stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.previousPlayerTrack();
@@ -494,7 +589,11 @@ export async function seekTo(positionMs: number): Promise<void> {
   const clamped = Math.max(0, Math.round(positionMs));
   setPlayerState("positionMs", clamped);
   if (audioEl && loadedStreamUrl) {
-    audioEl.currentTime = clamped / 1000;
+    if (audioEl.readyState >= 1) {
+      audioEl.currentTime = clamped / 1000;
+    } else {
+      pendingAudioSeekSec = clamped / 1000;
+    }
   }
   if (loadedYtKey) {
     lastYtReportedPosMs = clamped;
@@ -522,8 +621,8 @@ export async function updateVolume(volume: number): Promise<void> {
     const updated = await tauriApi.setPlayerVolume(clamped);
     applyPlayerEvent(updated);
   } catch {
-    // Stage 1 preview fallback if IPC is unavailable outside Tauri.
+    // Preview fallback if IPC is unavailable outside Tauri.
   }
 }
 
-export { playerState, playbackError };
+export { playerState, playbackError, ytNeedsInteraction };

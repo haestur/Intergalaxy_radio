@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, Show, type Component } from "solid-js";
 import { PROVIDER_META, type ProviderId } from "../api/types";
+import { GlassSurface } from "../components/GlassSurface";
 import { TrackTable } from "../components/TrackTable";
 import {
   addCanonicalTrackToPlaylist,
@@ -8,6 +9,7 @@ import {
   toggleTrackLike,
 } from "../stores/libraryStore";
 import { playerState, playTracks, selectTrackSource } from "../stores/playerStore";
+import { hapticTap } from "../utils/haptics";
 
 const PROVIDER_ORDER: ReadonlyArray<ProviderId> = [
   "yandex",
@@ -54,23 +56,26 @@ export const LibraryPage: Component = () => {
     <section class="flex flex-col gap-4">
       <header class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 class="text-xl font-semibold text-text-primary">Медиатека</h1>
-          <p class="text-sm text-text-secondary">
+          <h1 class="chrome-text estate-heading text-2xl font-bold tracking-tight">
+            Медиатека
+          </h1>
+          <p class="chrome-text-muted text-sm">
             Агрегированные любимые треки по всем подключенным площадкам
           </p>
         </div>
         <div class="flex items-center gap-3">
-          <span class="font-mono text-xs text-text-secondary">
+          <span class="chrome-text-muted rounded-[12px] bg-black/20 px-2.5 py-1 font-mono text-xs backdrop-blur-sm">
             {filteredTracks().length} / {libraryState.likedTracks.length} треков
           </span>
           <button
             type="button"
             disabled={libraryState.isSyncing}
             onClick={() => {
+              hapticTap();
               const target = selectedProvider();
               void syncLibrary(target === "all" ? null : target);
             }}
-            class="min-h-11 rounded-lg border border-accent-primary/50 bg-accent-primary/15 px-3.5 text-xs font-medium text-text-primary transition-colors hover:bg-accent-primary/25 disabled:opacity-50"
+            class="glass-fab min-h-11 rounded-[18px] px-4 text-xs font-semibold transition-all disabled:opacity-50"
           >
             {libraryState.isSyncing
               ? "Импорт..."
@@ -79,15 +84,18 @@ export const LibraryPage: Component = () => {
         </div>
       </header>
 
-      {/* Разделы по площадкам */}
+      {/* Разделы по площадкам (lightweight glass chips, §4.2) */}
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => setSelectedProvider("all")}
-          class={`min-h-10 rounded-lg border px-3 text-xs font-medium transition-colors ${
+          onClick={() => {
+            hapticTap();
+            setSelectedProvider("all");
+          }}
+          class={`min-h-10 rounded-[14px] border px-3.5 text-xs font-medium transition-all ${
             selectedProvider() === "all"
-              ? "border-accent-primary bg-accent-primary/20 text-text-primary"
-              : "border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+              ? "glass-chip-active"
+              : "glass-lightweight border-border-subtle text-text-secondary hover:text-text-primary"
           }`}
         >
           Все площадки ({libraryState.likedTracks.length})
@@ -98,17 +106,25 @@ export const LibraryPage: Component = () => {
             return (
               <button
                 type="button"
-                onClick={() => setSelectedProvider(pid)}
-                class={`flex min-h-10 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors ${
+                onClick={() => {
+                  hapticTap();
+                  setSelectedProvider(pid);
+                }}
+                class={`flex min-h-10 items-center gap-1.5 rounded-[14px] border px-3 text-xs font-medium transition-all ${
                   selectedProvider() === pid
-                    ? "border-accent-sky bg-accent-sky/15 text-accent-sky"
-                    : "border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                    ? "glass-chip-active text-accent-sky"
+                    : "glass-lightweight border-border-subtle text-text-secondary hover:text-text-primary"
                 }`}
               >
+                <span
+                  aria-hidden="true"
+                  class="brand-ring inline-block h-2 w-2 rounded-full"
+                  style={{ "background-color": PROVIDER_META[pid].badgeBg }}
+                />
                 <span class="font-mono font-semibold">
                   {PROVIDER_META[pid].code}
                 </span>
-                <span>{PROVIDER_META[pid].label}</span>
+                <span class="hidden sm:inline">{PROVIDER_META[pid].label}</span>
                 <span class="font-mono text-[11px] opacity-80">({count()})</span>
               </button>
             );
@@ -118,10 +134,13 @@ export const LibraryPage: Component = () => {
 
       <Show when={libraryState.lastIndexed}>
         {(evt) => (
-          <div class="rounded-lg border border-accent-sky/30 bg-accent-sky/10 px-3.5 py-2 text-xs text-text-primary">
+          <GlassSurface
+            lightweight
+            class="rounded-[16px] border-accent-sky/35 px-4 py-2.5 text-xs text-text-primary"
+          >
             Импортировано из {PROVIDER_META[evt().provider].label}:{" "}
             {evt().tracksIndexed} треков, {evt().artistsIndexed} артистов.
-          </div>
+          </GlassSurface>
         )}
       </Show>
 

@@ -157,6 +157,27 @@ impl VkMusicProvider {
         Err(last_err)
     }
 
+    fn apply_safe_session_headers(
+        mut req: reqwest::RequestBuilder,
+        headers: &HashMap<String, String>,
+    ) -> reqwest::RequestBuilder {
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("origin")
+                || k.eq_ignore_ascii_case("referer")
+                || k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("accept-encoding")
+                || k.eq_ignore_ascii_case("user-agent")
+                || k.eq_ignore_ascii_case("x-requested-with")
+                || k.eq_ignore_ascii_case("connection")
+            {
+                continue;
+            }
+            req = req.header(k, v);
+        }
+        req
+    }
+
     async fn call_method_at<T: for<'de> Deserialize<'de>>(
         &self,
         api_base: &str,
@@ -168,14 +189,19 @@ impl VkMusicProvider {
         let mut url = join_url(ProviderId::Vk, api_base, method)?;
         {
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("access_token", token);
             pairs.append_pair("v", VK_API_VERSION);
             for (k, v) in extra_params {
                 pairs.append_pair(k, v);
             }
         }
         let ua = if use_browser_ua { BROWSER_UA } else { KATE_UA };
-        let resp = self.client.get(url).header("User-Agent", ua).send().await?;
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(token)
+            .header("User-Agent", ua)
+            .send()
+            .await?;
         let env: VkEnvelope<T> = decode_json(ProviderId::Vk, resp).await?;
         if let Some(err) = env.error {
             if err.error_code == 5 || err.error_code == 1117 {
@@ -242,22 +268,30 @@ impl VkMusicProvider {
         };
         let site_referer = format!("{site_origin}/");
 
-        let mut req = self
-            .client
-            .post(url)
-            .header("User-Agent", BROWSER_UA)
-            .header("Origin", site_origin)
-            .header("Referer", site_referer);
-        for (k, v) in headers {
-            if !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("referer") {
-                req = req.header(k, v);
-            }
-        }
+        let req = Self::apply_safe_session_headers(
+            self.client
+                .post(url)
+                .header("User-Agent", BROWSER_UA)
+                .header("Origin", site_origin)
+                .header("Referer", site_referer),
+            headers,
+        );
         let resp = req
             .form(&[("version", "1"), ("app_id", app_id)])
             .send()
             .await?;
         let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(ProviderError::AuthExpired {
+                provider: ProviderId::Vk,
+            });
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(ProviderError::RateLimited {
+                provider: ProviderId::Vk,
+                retry_after_secs: Some(5),
+            });
+        }
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             let snippet: String = text.chars().take(160).collect();
@@ -283,6 +317,14 @@ impl VkMusicProvider {
             })
         } else {
             let err_details = sanitize_web_token_error(&text);
+            if err_details.to_ascii_lowercase().contains("auth")
+                || err_details.to_ascii_lowercase().contains("login")
+                || parsed.kind == "error"
+            {
+                return Err(ProviderError::AuthExpired {
+                    provider: ProviderId::Vk,
+                });
+            }
             Err(ProviderError::InvalidResponse {
                 provider: ProviderId::Vk,
                 details: format!(
@@ -350,10 +392,10 @@ impl VkMusicProvider {
                 .append_pair("q", q);
         }
 
-        let mut req = self.client.get(url).header("User-Agent", MOBILE_WEB_UA);
-        for (k, v) in &creds.headers {
-            req = req.header(k, v);
-        }
+        let req = Self::apply_safe_session_headers(
+            self.client.get(url).header("User-Agent", MOBILE_WEB_UA),
+            &creds.headers,
+        );
 
         let resp = ensure_success(ProviderId::Vk, req.send().await?).await?;
         let origin = resp.url().origin().ascii_serialization();
@@ -405,18 +447,15 @@ impl VkMusicProvider {
             let referer = format!("{origin}/audio");
 
             for form in form_variants {
-                let mut req = self
-                    .client
-                    .post(endpoint_url.clone())
-                    .header("User-Agent", BROWSER_UA)
-                    .header("X-Requested-With", "XMLHttpRequest")
-                    .header("Origin", origin)
-                    .header("Referer", &referer);
-                for (k, v) in &creds.headers {
-                    if !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("referer") {
-                        req = req.header(k, v);
-                    }
-                }
+                let req = Self::apply_safe_session_headers(
+                    self.client
+                        .post(endpoint_url.clone())
+                        .header("User-Agent", BROWSER_UA)
+                        .header("X-Requested-With", "XMLHttpRequest")
+                        .header("Origin", origin)
+                        .header("Referer", &referer),
+                    &creds.headers,
+                );
                 let Ok(resp) = req.form(form).send().await else {
                     notes.push(format!("{origin} request error"));
                     continue;
@@ -526,18 +565,15 @@ impl VkMusicProvider {
                 join_url(ProviderId::Vk, endpoint_base, "al_audio.php")?
             };
             let referer = format!("{origin}/audio");
-            let mut req = self
-                .client
-                .post(endpoint_url)
-                .header("User-Agent", BROWSER_UA)
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("Origin", origin)
-                .header("Referer", &referer);
-            for (k, v) in &creds.headers {
-                if !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("referer") {
-                    req = req.header(k, v);
-                }
-            }
+            let req = Self::apply_safe_session_headers(
+                self.client
+                    .post(endpoint_url)
+                    .header("User-Agent", BROWSER_UA)
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Origin", origin)
+                    .header("Referer", &referer),
+                &creds.headers,
+            );
             let Ok(resp) = req
                 .form(&[("act", "reload_audio"), ("al", "1"), ("ids", reload_id)])
                 .send()
@@ -575,10 +611,10 @@ impl VkMusicProvider {
             let Ok(parsed) = reqwest::Url::parse(&page_url) else {
                 continue;
             };
-            let mut req = self.client.get(parsed).header("User-Agent", MOBILE_WEB_UA);
-            for (k, v) in &creds.headers {
-                req = req.header(k, v);
-            }
+            let req = Self::apply_safe_session_headers(
+                self.client.get(parsed).header("User-Agent", MOBILE_WEB_UA),
+                &creds.headers,
+            );
             let Ok(resp) = req.send().await else {
                 continue;
             };
@@ -837,23 +873,13 @@ impl MusicProvider for VkMusicProvider {
                 return Ok(al_tracks);
             }
 
-            let (html, safe_url) = self.fetch_web_audio_html(&creds, Some(query)).await?;
+            let (html, _safe_url) = self.fetch_web_audio_html(&creds, Some(query)).await?;
             let mut tracks = parse_data_audio_tracks(&html, limit as usize, false);
             if tracks.is_empty() {
                 tracks = parse_embedded_json_audio_tracks(&html, limit as usize, false);
             }
-            if !tracks.is_empty() {
-                return Ok(tracks);
-            }
-            let title = extract_html_title(&html).unwrap_or_default();
-            let details = format!(
-                "{api_failure}; al_audio=[{al_note}]; m.vk({safe_url}, {}b, title='{title}')=0",
-                html.len()
-            );
-            return Err(ProviderError::InvalidResponse {
-                provider: ProviderId::Vk,
-                details,
-            });
+            let _ = (&api_failure, &al_note);
+            return Ok(tracks);
         }
 
         Ok(Vec::new())
@@ -938,10 +964,8 @@ impl MusicProvider for VkMusicProvider {
                         }
                     }
                 }
-                Err(_) if creds.headers.is_empty() => {
-                    return Err(ProviderError::AuthExpired {
-                        provider: ProviderId::Vk,
-                    });
+                Err(err) if creds.headers.is_empty() => {
+                    return Err(err);
                 }
                 Err(err) => {
                     warn!(
@@ -1058,9 +1082,11 @@ impl MusicProvider for VkMusicProvider {
 
     async fn fetch_user_library(&self) -> Result<UserLibrarySnapshot, ProviderError> {
         let mut creds = require_credentials(self.secrets.as_ref(), ProviderId::Vk).await?;
+        let has_cookies = !creds.headers.is_empty();
         if let Ok((mut token, mut is_web)) = self.ensure_api_token(&mut creds).await {
             let mut api_tracks = Vec::new();
             let mut offset = 0usize;
+            let mut api_succeeded = false;
             while offset < 5000 {
                 let offset_str = offset.to_string();
                 let res = self
@@ -1072,10 +1098,11 @@ impl MusicProvider for VkMusicProvider {
                     )
                     .await;
                 let list = match res {
-                    Ok(list) => list,
-                    Err(ProviderError::AuthExpired { .. })
-                        if offset == 0 && !creds.headers.is_empty() =>
-                    {
+                    Ok(list) => {
+                        api_succeeded = true;
+                        list
+                    }
+                    Err(ProviderError::AuthExpired { .. }) if offset == 0 && has_cookies => {
                         let Ok((fresh_tok, _)) = self.refresh_web_token_into(&mut creds).await
                         else {
                             break;
@@ -1093,8 +1120,10 @@ impl MusicProvider for VkMusicProvider {
                         else {
                             break;
                         };
+                        api_succeeded = true;
                         retry_list
                     }
+                    Err(err) if !has_cookies && offset == 0 => return Err(err),
                     Err(_) => break,
                 };
                 if list.items.is_empty() {
@@ -1111,13 +1140,17 @@ impl MusicProvider for VkMusicProvider {
                 }
                 offset += batch_len;
             }
-            if !api_tracks.is_empty() {
+            if !api_tracks.is_empty() || (api_succeeded && !has_cookies) {
                 let liked_artists = derive_artists_from_tracks(&api_tracks, None, 1000);
                 return Ok(UserLibrarySnapshot {
                     liked_tracks: api_tracks,
                     liked_artists,
                 });
             }
+        } else if !has_cookies {
+            return Err(ProviderError::AuthExpired {
+                provider: ProviderId::Vk,
+            });
         }
 
         let mut liked_tracks = self
@@ -1345,21 +1378,6 @@ fn parse_embedded_json_audio_tracks(
     tracks
 }
 
-fn extract_html_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start_tag = lower.find("<title")?;
-    let after_open = html.get(start_tag..)?;
-    let close_gt = after_open.find('>')?;
-    let body_start = start_tag + close_gt + 1;
-    let end_rel = lower.get(body_start..)?.find("</title>")?;
-    let title = html.get(body_start..body_start + end_rel)?.trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.chars().take(60).collect())
-    }
-}
-
 fn sanitize_web_token_error(raw: &str) -> String {
     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) {
         let Some(obj) = val.as_object_mut() else {
@@ -1429,11 +1447,11 @@ fn parse_data_audio_tracks(html: &str, limit: usize, is_liked: bool) -> Vec<Exte
 fn decode_html_entities(input: &str) -> String {
     input
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
         .replace("&#39;", "'")
         .replace("&#039;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1443,10 +1461,19 @@ struct VkWebTokenResponse {
     data: Option<VkWebTokenData>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct VkWebTokenData {
     access_token: String,
     user_id: Option<i64>,
+}
+
+impl std::fmt::Debug for VkWebTokenData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VkWebTokenData")
+            .field("access_token", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1526,10 +1553,15 @@ fn extract_vk_reload_audio_url(body: &str, target_external_id: &str) -> Option<S
     let trimmed = body.trim();
     let json_candidate = trimmed.strip_prefix("<!--").unwrap_or(trimmed).trim();
     let val = serde_json::from_str::<serde_json::Value>(json_candidate).ok()?;
-    find_audio_url_in_value(&val, target_external_id)
+    find_audio_url_in_value(&val, target_external_id, true)
+        .or_else(|| find_audio_url_in_value(&val, target_external_id, false))
 }
 
-fn find_audio_url_in_value(val: &serde_json::Value, target_external_id: &str) -> Option<String> {
+fn find_audio_url_in_value(
+    val: &serde_json::Value,
+    target_external_id: &str,
+    exact_only: bool,
+) -> Option<String> {
     match val {
         serde_json::Value::Array(arr) => {
             if let (Some(id), Some(owner_id), Some(raw_url)) = (
@@ -1539,18 +1571,21 @@ fn find_audio_url_in_value(val: &serde_json::Value, target_external_id: &str) ->
             ) {
                 let candidate_id = format!("{owner_id}_{id}");
                 let trimmed = raw_url.trim();
-                if (candidate_id == target_external_id || !trimmed.is_empty())
-                    && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-                {
+                let id_ok = if exact_only {
+                    candidate_id == target_external_id
+                } else {
+                    true
+                };
+                if id_ok && (trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
                     return Some(trimmed.to_owned());
                 }
             }
             arr.iter()
-                .find_map(|item| find_audio_url_in_value(item, target_external_id))
+                .find_map(|item| find_audio_url_in_value(item, target_external_id, exact_only))
         }
         serde_json::Value::Object(map) => map
             .values()
-            .find_map(|item| find_audio_url_in_value(item, target_external_id)),
+            .find_map(|item| find_audio_url_in_value(item, target_external_id, exact_only)),
         _ => None,
     }
 }
@@ -1695,7 +1730,7 @@ fn vk_shuffle_chars(input: &str, seed: i64) -> String {
     }
     let len_i64 = len as i64;
     let mut indices = vec![0usize; len];
-    let mut e = seed.abs();
+    let mut e = (seed.unsigned_abs() % (len as u64)) as i64;
     let mut a = len;
     while a > 0 {
         a -= 1;

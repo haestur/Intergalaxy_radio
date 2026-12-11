@@ -109,15 +109,14 @@ impl MusicProvider for SoundCloudProvider {
             })?;
 
         let url = join_url(ProviderId::Soundcloud, &self.api_base, "oauth2/token")?;
-        let resp = self
-            .client
-            .post(url)
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh.as_str()),
-            ])
-            .send()
-            .await?;
+        let mut params = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ];
+        if let Some(cid) = creds.client_id.as_deref().filter(|c| !c.trim().is_empty()) {
+            params.push(("client_id", cid));
+        }
+        let resp = self.client.post(url).form(&params).send().await?;
         let token_res: SoundCloudTokenResponse = decode_json(ProviderId::Soundcloud, resp).await?;
         creds.access_token = Some(token_res.access_token);
         if let Some(next_refresh) = token_res.refresh_token {
@@ -197,12 +196,22 @@ impl MusicProvider for SoundCloudProvider {
             reason: "no progressive or HLS transcoding available".to_owned(),
         })?;
 
-        let stream_resp = self
-            .client
-            .get(&selected.url)
-            .bearer_auth(token)
-            .send()
-            .await?;
+        let parsed_stream_url =
+            reqwest::Url::parse(&selected.url).map_err(|err| ProviderError::InvalidResponse {
+                provider: ProviderId::Soundcloud,
+                details: format!("invalid transcoding URL: {err}"),
+            })?;
+        let mut stream_req = self.client.get(parsed_stream_url.clone());
+        let is_trusted_host = parsed_stream_url.host_str().is_some_and(|h| {
+            h.ends_with(".soundcloud.com")
+                || h == "soundcloud.com"
+                || h == "127.0.0.1"
+                || h == "localhost"
+        });
+        if is_trusted_host {
+            stream_req = stream_req.bearer_auth(token);
+        }
+        let stream_resp = stream_req.send().await?;
         let resolved: SoundCloudStreamUrl =
             decode_json(ProviderId::Soundcloud, stream_resp).await?;
 
@@ -268,50 +277,83 @@ impl MusicProvider for SoundCloudProvider {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Soundcloud).await?;
         let token = require_access_token(ProviderId::Soundcloud, &creds)?;
 
-        let likes_url = join_url(ProviderId::Soundcloud, &self.api_base, "me/track_likes")?;
-        let likes_resp = self.client.get(likes_url).bearer_auth(token).send().await?;
-        let likes: SoundCloudCollection<SoundCloudTrackLikeEntry> =
-            decode_json(ProviderId::Soundcloud, likes_resp).await?;
+        let mut liked_tracks = Vec::new();
+        let mut next_likes: Option<String> = {
+            let mut u = join_url(ProviderId::Soundcloud, &self.api_base, "me/track_likes")?;
+            u.query_pairs_mut().append_pair("limit", "100");
+            Some(u.to_string())
+        };
+        for _ in 0..10 {
+            let Some(url_str) = next_likes.take() else {
+                break;
+            };
+            let likes_resp = self.client.get(&url_str).bearer_auth(token).send().await?;
+            let likes: SoundCloudCollection<SoundCloudTrackLikeEntry> =
+                decode_json(ProviderId::Soundcloud, likes_resp).await?;
+            for entry in likes.collection {
+                if let Some(track_item) = entry.track {
+                    let mut track: ExternalTrack = track_item.into();
+                    track.is_liked = true;
+                    liked_tracks.push(track);
+                }
+            }
+            next_likes = likes.next_href;
+        }
 
-        let followings_url = join_url(ProviderId::Soundcloud, &self.api_base, "me/followings")?;
-        let followings_resp = self
-            .client
-            .get(followings_url)
-            .bearer_auth(token)
-            .send()
-            .await?;
-        let followings: SoundCloudCollection<SoundCloudUser> =
-            decode_json(ProviderId::Soundcloud, followings_resp).await?;
+        let mut liked_artists = Vec::new();
+        let mut next_followings: Option<String> = {
+            let mut u = join_url(ProviderId::Soundcloud, &self.api_base, "me/followings")?;
+            u.query_pairs_mut().append_pair("limit", "100");
+            Some(u.to_string())
+        };
+        for _ in 0..10 {
+            let Some(url_str) = next_followings.take() else {
+                break;
+            };
+            let followings_resp = self.client.get(&url_str).bearer_auth(token).send().await?;
+            let followings: SoundCloudCollection<SoundCloudUser> =
+                decode_json(ProviderId::Soundcloud, followings_resp).await?;
+            for user in followings.collection {
+                liked_artists.push(user.into());
+            }
+            next_followings = followings.next_href;
+        }
 
         Ok(UserLibrarySnapshot {
-            liked_tracks: likes
-                .collection
-                .into_iter()
-                .map(|entry| {
-                    let mut track: ExternalTrack = entry.track.into();
-                    track.is_liked = true;
-                    track
-                })
-                .collect(),
-            liked_artists: followings.collection.into_iter().map(Into::into).collect(),
+            liked_tracks,
+            liked_artists,
         })
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct SoundCloudTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
 }
 
+impl std::fmt::Debug for SoundCloudTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoundCloudTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SoundCloudCollection<T> {
+    #[serde(default = "Vec::new")]
     collection: Vec<T>,
+    next_href: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SoundCloudTrackLikeEntry {
-    track: SoundCloudTrack,
+    track: Option<SoundCloudTrack>,
 }
 
 #[derive(Debug, Deserialize)]

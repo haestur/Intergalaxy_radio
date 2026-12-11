@@ -5,6 +5,7 @@ import {
   type ExternalArtist,
   type ProviderId,
 } from "../api/types";
+import { GlassSurface } from "../components/GlassSurface";
 import { ProviderBadge } from "../components/ProviderBadge";
 import {
   libraryState,
@@ -14,6 +15,7 @@ import {
   syncLibrary,
   toggleArtistLike,
 } from "../stores/libraryStore";
+import { hapticLongPress, hapticSuccess, hapticTap } from "../utils/haptics";
 
 const PROVIDER_ORDER: ReadonlyArray<ProviderId> = [
   "yandex",
@@ -80,11 +82,13 @@ export const ArtistsPage: Component = () => {
   };
 
   return (
-    <section class="flex flex-col gap-4">
+    <section class="flex flex-col gap-5">
       <header class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 class="text-xl font-semibold text-text-primary">Артисты</h1>
-          <p class="text-sm text-text-secondary">
+          <h1 class="chrome-text estate-heading text-2xl font-bold tracking-tight">
+            Артисты
+          </h1>
+          <p class="chrome-text-muted text-sm">
             Кросс-сервисные подписки, статус очереди синхронизации и ручная привязка
           </p>
         </div>
@@ -94,18 +98,20 @@ export const ArtistsPage: Component = () => {
             type="button"
             disabled={libraryState.isSyncing}
             onClick={() => {
+              hapticTap();
               void syncLibrary(null);
             }}
-            class="min-h-10 rounded-lg border border-border-subtle bg-bg-surface px-3 text-xs text-text-secondary hover:bg-bg-hover hover:text-text-primary disabled:opacity-50"
+            class="glass-lightweight min-h-10 rounded-[14px] border border-border-subtle px-3.5 text-xs font-medium text-text-primary hover:bg-bg-hover/60 disabled:opacity-50"
           >
             {libraryState.isSyncing ? "Импорт..." : "Обновить из сервисов"}
           </button>
           <button
             type="button"
             onClick={() => {
+              hapticTap();
               void runSyncQueue();
             }}
-            class="min-h-10 rounded-lg border border-accent-primary/50 bg-accent-primary/15 px-3 text-xs font-medium text-text-primary hover:bg-accent-primary/25"
+            class="glass-fab min-h-10 rounded-[16px] px-4 text-xs font-semibold"
           >
             Прогнать очередь
           </button>
@@ -119,22 +125,28 @@ export const ArtistsPage: Component = () => {
           libraryState.syncProgress.failed > 0
         }
       >
-        <div class="rounded-lg border border-border-subtle bg-bg-surface px-3.5 py-2 font-mono text-xs text-text-secondary">
+        <GlassSurface
+          lightweight
+          class="rounded-[16px] px-4 py-2.5 font-mono text-xs text-text-primary"
+        >
           Очередь кросс-лайков: ожидание={libraryState.syncProgress.pending} | в
           работе={libraryState.syncProgress.processing} | ошибки=
           {libraryState.syncProgress.failed}
-        </div>
+        </GlassSurface>
       </Show>
 
       {/* Фильтр по площадкам */}
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => setSelectedProvider("all")}
-          class={`min-h-10 rounded-lg border px-3 text-xs font-medium transition-colors ${
+          onClick={() => {
+            hapticTap();
+            setSelectedProvider("all");
+          }}
+          class={`min-h-10 rounded-[14px] border px-3.5 text-xs font-medium transition-all ${
             selectedProvider() === "all"
-              ? "border-accent-primary bg-accent-primary/20 text-text-primary"
-              : "border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+              ? "glass-chip-active"
+              : "glass-lightweight border-border-subtle text-text-secondary hover:text-text-primary"
           }`}
         >
           Все ({libraryState.artists.length})
@@ -148,51 +160,84 @@ export const ArtistsPage: Component = () => {
             return (
               <button
                 type="button"
-                onClick={() => setSelectedProvider(pid)}
-                class={`rounded-lg border px-3 py-1.5 font-mono text-xs transition-colors ${
+                onClick={() => {
+                  hapticTap();
+                  setSelectedProvider(pid);
+                }}
+                class={`flex min-h-10 items-center gap-1.5 rounded-[14px] border px-3 font-mono text-xs transition-all ${
                   selectedProvider() === pid
-                    ? "border-accent-sky bg-accent-sky/15 text-accent-sky"
-                    : "border-border-subtle bg-bg-surface text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                    ? "glass-chip-active text-accent-sky"
+                    : "glass-lightweight border-border-subtle text-text-secondary hover:text-text-primary"
                 }`}
               >
-                {PROVIDER_META[pid].code} ({count()})
+                <span
+                  aria-hidden="true"
+                  class="brand-ring inline-block h-2 w-2 rounded-full"
+                  style={{ "background-color": PROVIDER_META[pid].badgeBg }}
+                />
+                <span>
+                  {PROVIDER_META[pid].code} ({count()})
+                </span>
               </button>
             );
           }}
         </For>
       </div>
 
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
         <For
           each={filteredArtists()}
           fallback={
-            <div class="col-span-full rounded-xl border border-border-subtle bg-bg-surface px-4 py-10 text-center text-sm text-text-secondary">
+            <GlassSurface class="col-span-full rounded-[24px] px-5 py-10 text-center text-sm text-text-secondary">
               Артисты появятся после подключения аккаунтов и синхронизации медиатеки.
-            </div>
+            </GlassSurface>
           }
         >
           {(artist) => {
             const isLinking = () => linkingArtistId() === artist.id;
             return (
-              <article class="flex flex-col justify-between gap-3 rounded-xl border border-border-subtle bg-bg-surface p-4">
-                <div class="flex flex-col gap-2">
-                  <div class="flex items-center justify-between gap-2">
-                    <h2 class="truncate text-base font-medium text-text-primary">
-                      {artist.name}
-                    </h2>
+              <GlassSurface
+                interactive
+                class="flex flex-col justify-between gap-3.5 rounded-[24px] p-4"
+              >
+                <div class="flex flex-col gap-3">
+                  <div class="flex items-center justify-between gap-2.5">
+                    <div class="flex min-w-0 items-center gap-2.5">
+                      <Show
+                        when={artist.avatarUrl}
+                        fallback={
+                          <div class="brand-ring flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-500/30 to-indigo-500/30 font-mono text-xs font-bold text-text-primary">
+                            {artist.name.slice(0, 2).toUpperCase()}
+                          </div>
+                        }
+                      >
+                        {(avatar) => (
+                          <img
+                            src={avatar()}
+                            alt={artist.name}
+                            loading="lazy"
+                            class="brand-ring h-10 w-10 shrink-0 rounded-full object-cover"
+                          />
+                        )}
+                      </Show>
+                      <h2 class="estate-card-title truncate font-semibold text-text-primary">
+                        {artist.name}
+                      </h2>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
+                        hapticLongPress();
                         void toggleArtistLike(
                           artist.id,
                           !artist.isLiked,
                           true,
                         );
                       }}
-                      class={`min-h-9 shrink-0 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+                      class={`min-h-9 shrink-0 rounded-[12px] border px-2.5 text-xs font-semibold transition-all ${
                         artist.isLiked
-                          ? "border-accent-primary/60 bg-accent-primary/20 text-accent-sky"
-                          : "border-border-subtle bg-bg-base text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                          ? "glass-chip-active text-accent-sky"
+                          : "border-border-subtle bg-bg-surface/50 text-text-secondary hover:bg-bg-hover hover:text-text-primary"
                       }`}
                     >
                       {artist.isLiked ? "♥ На всех" : "♡ Лайк"}
@@ -202,7 +247,7 @@ export const ArtistsPage: Component = () => {
                   <div class="flex flex-wrap gap-1.5">
                     <For each={artist.sources}>
                       {(source) => (
-                        <div class="flex items-center gap-1 rounded border border-border-subtle bg-bg-base px-1.5 py-0.5">
+                        <div class="flex items-center gap-1 rounded-[10px] border border-border-subtle bg-bg-base/40 px-1.5 py-0.5">
                           <ProviderBadge
                             provider={source.provider}
                             active={source.isLikedRemote}
@@ -217,31 +262,32 @@ export const ArtistsPage: Component = () => {
                   </div>
                 </div>
 
-                <div class="flex items-center justify-between border-t border-border-subtle pt-2">
+                <div class="flex items-center justify-between border-t border-border-subtle pt-2.5">
                   <button
                     type="button"
                     onClick={() => {
+                      hapticTap();
                       if (isLinking()) {
                         setLinkingArtistId(null);
                       } else {
                         openManualLink(artist.id, "vk");
                       }
                     }}
-                    class="text-xs text-text-secondary hover:text-text-primary"
+                    class="text-xs font-medium text-text-secondary transition-colors hover:text-text-primary"
                   >
                     {isLinking() ? "Закрыть привязку" : "Привязать вручную"}
                   </button>
                 </div>
 
                 <Show when={isLinking()}>
-                  <div class="flex flex-col gap-2 rounded-lg border border-border-subtle bg-bg-base p-2.5">
+                  <div class="flex flex-col gap-2 rounded-[16px] border border-border-subtle bg-bg-base/55 p-3">
                     <div class="flex gap-2">
                       <select
                         value={linkProvider()}
                         onChange={(e) =>
                           setLinkProvider(e.currentTarget.value as ProviderId)
                         }
-                        class="min-h-9 rounded border border-border-subtle bg-bg-surface px-2 text-xs text-text-primary"
+                        class="min-h-9 rounded-[12px] border border-border-subtle bg-bg-surface/80 px-2 text-xs text-text-primary"
                       >
                         <For each={PROVIDER_ORDER}>
                           {(pid) => (
@@ -257,7 +303,7 @@ export const ArtistsPage: Component = () => {
                         onClick={() => {
                           void handleFindCandidates(artist.name);
                         }}
-                        class="min-h-9 flex-1 rounded bg-accent-primary px-2.5 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50"
+                        class="glass-fab min-h-9 flex-1 rounded-[12px] px-2.5 text-xs font-semibold disabled:opacity-50"
                       >
                         {searchingCandidates() ? "Поиск..." : "Найти"}
                       </button>
@@ -274,9 +320,12 @@ export const ArtistsPage: Component = () => {
                                   artist.id,
                                   cand.provider,
                                   cand.externalId,
-                                ).then(() => setLinkingArtistId(null));
+                                ).then(() => {
+                                  hapticSuccess();
+                                  setLinkingArtistId(null);
+                                });
                               }}
-                              class="flex items-center justify-between rounded border border-border-subtle bg-bg-surface px-2 py-1 text-left text-xs text-text-primary hover:bg-bg-hover"
+                              class="flex items-center justify-between rounded-[10px] border border-border-subtle bg-bg-surface/60 px-2.5 py-1.5 text-left text-xs text-text-primary hover:bg-bg-hover"
                             >
                               <span class="truncate">{cand.name}</span>
                               <span class="ml-2 font-mono text-[10px] text-text-secondary">
@@ -294,7 +343,7 @@ export const ArtistsPage: Component = () => {
                         value={manualIdInput()}
                         onInput={(e) => setManualIdInput(e.currentTarget.value)}
                         placeholder="Или externalId вручную..."
-                        class="min-h-9 flex-1 rounded border border-border-subtle bg-bg-surface px-2 text-xs text-text-primary"
+                        class="min-h-9 flex-1 rounded-[12px] border border-border-subtle bg-bg-surface/70 px-2.5 text-xs text-text-primary"
                       />
                       <button
                         type="button"
@@ -305,17 +354,20 @@ export const ArtistsPage: Component = () => {
                               artist.id,
                               linkProvider(),
                               extId,
-                            ).then(() => setLinkingArtistId(null));
+                            ).then(() => {
+                              hapticSuccess();
+                              setLinkingArtistId(null);
+                            });
                           }
                         }}
-                        class="min-h-9 rounded border border-border-subtle bg-bg-surface px-2.5 text-xs text-text-primary hover:bg-bg-hover"
+                        class="min-h-9 rounded-[12px] border border-border-subtle bg-bg-surface/70 px-3 text-xs text-text-primary hover:bg-bg-hover"
                       >
                         Ок
                       </button>
                     </div>
                   </div>
                 </Show>
-              </article>
+              </GlassSurface>
             );
           }}
         </For>

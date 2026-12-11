@@ -1,5 +1,7 @@
 import { For, Show, type Component } from "solid-js";
 import type { CanonicalTrack, PlaylistDto, ProviderId } from "../api/types";
+import { hapticLongPress, hapticTap } from "../utils/haptics";
+import { GlassSurface } from "./GlassSurface";
 import { ProviderBadge } from "./ProviderBadge";
 
 export interface TrackTableProps {
@@ -14,6 +16,7 @@ export interface TrackTableProps {
 }
 
 function formatDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "—";
   const totalSeconds = Math.floor(durationMs / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
@@ -26,12 +29,12 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
     Boolean(props.onAddToPlaylist && (props.playlists?.length ?? 0) > 0);
 
   return (
-    <div class="overflow-hidden rounded-xl border border-border-subtle bg-bg-surface">
+    <GlassSurface class="rounded-[24px]">
       <div
-        class={`hidden md:grid border-b border-border-subtle px-4 py-2.5 text-xs font-medium uppercase tracking-wider text-text-secondary ${
+        class={`hidden md:grid border-b border-border-subtle px-5 py-3 text-[11px] font-semibold uppercase tracking-wider text-text-secondary ${
           hasActions()
-            ? "md:grid-cols-[1fr_180px_72px_150px]"
-            : "md:grid-cols-[1fr_180px_72px]"
+            ? "md:grid-cols-[1fr_196px_68px_162px]"
+            : "md:grid-cols-[1fr_196px_68px]"
         }`}
       >
         <span>Трек / Артист</span>
@@ -45,38 +48,64 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
       <Show
         when={props.tracks.length > 0}
         fallback={
-          <div class="px-4 py-10 text-center text-sm text-text-secondary">
+          <div class="px-5 py-12 text-center text-sm text-text-secondary">
             Треки не найдены. Подключите сервисы или выполните поиск.
           </div>
         }
       >
-        <div class="divide-y divide-border-subtle">
+        <div class="divide-y divide-border-subtle/70">
           <For each={props.tracks}>
             {(track) => {
               const isCurrent = () => props.activeTrackId === track.id;
               return (
                 <div
-                  class={`grid grid-cols-1 gap-2 px-4 py-2.5 transition-colors md:items-center ${
+                  class={`grid grid-cols-1 gap-2.5 px-4 py-3 transition-colors md:items-center md:px-5 ${
                     hasActions()
-                      ? "md:grid-cols-[1fr_180px_72px_150px]"
-                      : "md:grid-cols-[1fr_180px_72px]"
-                  } ${isCurrent() ? "bg-accent-primary/10" : "hover:bg-bg-hover"}`}
+                      ? "md:grid-cols-[1fr_196px_68px_162px]"
+                      : "md:grid-cols-[1fr_196px_68px]"
+                  } ${
+                    isCurrent()
+                      ? "bg-accent-sky/14 shadow-[inset_3px_0_0_#38BDF8]"
+                      : "hover:bg-bg-hover/45"
+                  }`}
                 >
                   <button
                     type="button"
-                    onClick={() => props.onPlayTrack(track)}
-                    class="flex min-h-11 min-w-0 flex-col justify-center text-left"
+                    onClick={() => {
+                      hapticTap();
+                      props.onPlayTrack(track);
+                    }}
+                    class="flex min-h-11 min-w-0 items-center gap-3 text-left"
                   >
-                    <span
-                      class={`truncate text-sm font-medium ${
-                        isCurrent() ? "text-accent-sky" : "text-text-primary"
-                      }`}
+                    <Show
+                      when={track.coverUrl}
+                      fallback={
+                        <div class="brand-ring flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-gradient-to-br from-sky-500/25 to-indigo-500/25 font-mono text-[11px] font-semibold text-text-secondary">
+                          {track.title.slice(0, 2).toUpperCase()}
+                        </div>
+                      }
                     >
-                      {track.title}
-                    </span>
-                    <span class="truncate text-xs text-text-secondary">
-                      {track.artistNames}
-                    </span>
+                      {(cover) => (
+                        <img
+                          src={cover()}
+                          alt={track.title}
+                          loading="lazy"
+                          class="h-10 w-10 shrink-0 rounded-[12px] border border-white/15 object-cover shadow-sm"
+                        />
+                      )}
+                    </Show>
+                    <div class="min-w-0 flex-1">
+                      <div
+                        class={`estate-card-title truncate font-medium ${
+                          isCurrent() ? "text-accent-sky" : "text-text-primary"
+                        }`}
+                      >
+                        {track.title}
+                      </div>
+                      <div class="estate-card-subtitle truncate text-text-secondary">
+                        {track.artistNames}
+                      </div>
+                    </div>
                   </button>
 
                   <div class="flex flex-wrap items-center gap-1.5">
@@ -107,11 +136,14 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
                           <button
                             type="button"
                             aria-label={track.isLiked ? "Убрать лайк" : "Лайк"}
-                            onClick={() => toggleFn()(track)}
-                            class={`inline-flex min-h-9 min-w-9 items-center justify-center rounded-md border px-2 text-xs transition-colors ${
+                            onClick={() => {
+                              hapticLongPress();
+                              toggleFn()(track);
+                            }}
+                            class={`inline-flex min-h-10 min-w-10 items-center justify-center rounded-[12px] border px-2 text-sm transition-all ${
                               track.isLiked
-                                ? "border-accent-primary/60 bg-accent-primary/15 text-accent-sky"
-                                : "border-border-subtle bg-bg-base text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                                ? "glass-chip-active text-accent-sky"
+                                : "border-border-subtle bg-bg-surface/50 text-text-secondary hover:bg-bg-hover hover:text-text-primary"
                             }`}
                           >
                             {track.isLiked ? "♥" : "♡"}
@@ -131,11 +163,12 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
                           onChange={(e) => {
                             const pid = e.currentTarget.value;
                             if (pid) {
+                              hapticTap();
                               props.onAddToPlaylist?.(pid, track);
                               e.currentTarget.value = "";
                             }
                           }}
-                          class="min-h-9 max-w-[116px] rounded-md border border-border-subtle bg-bg-base px-2 text-xs text-text-secondary focus:border-accent-primary focus:outline-none"
+                          class="min-h-10 max-w-[122px] rounded-[12px] border border-border-subtle bg-bg-surface/70 px-2.5 text-xs text-text-primary focus:border-accent-sky focus:outline-none"
                         >
                           <option value="">+ Плейлист</option>
                           <For each={props.playlists ?? []}>
@@ -155,6 +188,6 @@ export const TrackTable: Component<TrackTableProps> = (props) => {
           </For>
         </div>
       </Show>
-    </div>
+    </GlassSurface>
   );
 };

@@ -8,6 +8,7 @@ import type {
   CanonicalTrack,
   ExternalArtist,
   LibraryIndexedEvent,
+  LibrarySyncFinishedEvent,
   PlayerStateDto,
   PlaylistDto,
   PlaylistItemDto,
@@ -21,6 +22,23 @@ import type {
 
 function hasTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** Extracts a human-readable message from Tauri `AppError` payloads, `Error`, or strings. */
+export function extractAppErrorMessage(err: unknown, fallback: string): string {
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err;
+  }
+  if (err && typeof err === "object" && "message" in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === "string" && msg.trim().length > 0) {
+      return msg;
+    }
+  }
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  return fallback;
 }
 
 export const tauriApi = {
@@ -240,11 +258,13 @@ export const tauriApi = {
     tracks: CanonicalTrack[],
     startIndex: number,
     preferredProvider: ProviderId | null = null,
+    perTrackPreferences: Record<string, ProviderId> | null = null,
   ): Promise<PlayerStateDto> {
     return invoke<PlayerStateDto>("player_play_tracks", {
       tracks,
       startIndex,
       preferredProvider,
+      perTrackPreferences,
     });
   },
 
@@ -286,6 +306,16 @@ export const tauriApi = {
     });
   },
 
+  async reportPlaybackError(
+    provider: ProviderId,
+    reason: string,
+  ): Promise<PlayerStateDto> {
+    return invoke<PlayerStateDto>("player_report_playback_error", {
+      provider,
+      reason,
+    });
+  },
+
   async setPlayerVolume(volume: number): Promise<PlayerStateDto> {
     return invoke<PlayerStateDto>("player_set_volume", { volume });
   },
@@ -323,6 +353,15 @@ export const tauriApi = {
   ): Promise<UnlistenFn> {
     if (!hasTauriRuntime()) return () => {};
     return listen<LibraryIndexedEvent>("library://indexed", (event) => {
+      handler(event.payload);
+    });
+  },
+
+  async onLibrarySyncFinished(
+    handler: (payload: LibrarySyncFinishedEvent) => void,
+  ): Promise<UnlistenFn> {
+    if (!hasTauriRuntime()) return () => {};
+    return listen<LibrarySyncFinishedEvent>("library://sync-finished", (event) => {
       handler(event.payload);
     });
   },

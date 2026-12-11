@@ -78,7 +78,8 @@ pub async fn sync_provider_library(
     })
 }
 
-/// Updates a track's local like state and propagates the change to connected providers.
+/// Updates a track's local like state and queues cross-provider sync jobs (also
+/// applying immediately to connected providers if desired via `process_sync_queue_batch`).
 pub async fn toggle_track_like_everywhere(
     db: &Database,
     registry: &ProviderRegistry,
@@ -86,20 +87,27 @@ pub async fn toggle_track_like_everywhere(
     liked: bool,
 ) -> Result<CanonicalTrack, CoreError> {
     let track = db.toggle_track_like(track_id, liked).await?;
+    let active_providers = list_sync_targets(db, None).await?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+    let task_type = if liked {
+        SyncTaskType::LikeTrack
+    } else {
+        SyncTaskType::UnlikeTrack
+    };
+
     for source in &track.sources {
-        if !source.is_available {
+        if !source.is_available || !active_providers.contains(&source.provider) {
             continue;
         }
-        let Some(adapter) = registry.get(source.provider) else {
+        if registry.get(source.provider).is_none() {
             continue;
-        };
-        if let Err(err) = adapter.set_track_like(&source.external_id, liked).await {
-            warn!(
-                provider = %source.provider,
-                error = %err,
-                "failed to propagate track like remotely"
-            );
         }
+        let _ = db
+            .enqueue_sync_task(task_type, &track.id, source.provider, now_unix)
+            .await;
     }
     Ok(track)
 }
@@ -157,9 +165,16 @@ pub async fn link_artist_source(
                 warn!(
                     provider = %provider,
                     error = %err,
-                    "manual artist link succeeded locally, remote like deferred"
+                    "manual artist link succeeded locally, remote like enqueued"
                 );
                 sync_status = ArtistSyncStatus::Pending;
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+                    .unwrap_or(0);
+                let _ = db
+                    .enqueue_sync_task(SyncTaskType::LikeArtist, artist_id, provider, now_unix)
+                    .await;
             }
         }
     }
@@ -191,6 +206,20 @@ pub async fn search_artist_candidates(
         .map_err(CoreError::from)
 }
 
+fn provider_semaphore(provider: ProviderId) -> Arc<Semaphore> {
+    static PROVIDER_SEMS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<ProviderId, Arc<Semaphore>>>,
+    > = std::sync::OnceLock::new();
+    let map = PROVIDER_SEMS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        return guard
+            .entry(provider)
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PER_PROVIDER)))
+            .clone();
+    }
+    Arc::new(Semaphore::new(MAX_CONCURRENT_PER_PROVIDER))
+}
+
 /// Processes a batch of due tasks from `sync_queue` with per-provider concurrency caps
 /// and exponential backoff on transient failures / `HTTP 429`.
 pub async fn process_sync_queue_batch(
@@ -203,7 +232,6 @@ pub async fn process_sync_queue_batch(
         return db.sync_queue_progress().await.map_err(CoreError::from);
     }
 
-    let mut semaphores: HashMap<ProviderId, Arc<Semaphore>> = HashMap::new();
     let mut join_set = JoinSet::new();
 
     for task in tasks {
@@ -221,10 +249,7 @@ pub async fn process_sync_queue_batch(
             continue;
         };
 
-        let sem = semaphores
-            .entry(task.target_provider)
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PER_PROVIDER)))
-            .clone();
+        let sem = provider_semaphore(task.target_provider);
         let db_clone = db.clone();
 
         join_set.spawn(async move {
@@ -250,11 +275,16 @@ async fn run_single_sync_task(
     task: &SyncQueueTask,
     now_unix: i64,
 ) {
+    let started = std::time::Instant::now();
     let outcome = match task.task_type {
         SyncTaskType::LikeArtist => sync_artist_task(db, adapter, &task.entity_id, true).await,
         SyncTaskType::UnlikeArtist => sync_artist_task(db, adapter, &task.entity_id, false).await,
-        SyncTaskType::LikeTrack | SyncTaskType::UnlikeTrack => Ok(()),
+        SyncTaskType::LikeTrack => sync_track_task(db, adapter, &task.entity_id, true).await,
+        SyncTaskType::UnlikeTrack => sync_track_task(db, adapter, &task.entity_id, false).await,
     };
+
+    let elapsed_secs = i64::try_from(started.elapsed().as_secs()).unwrap_or(0);
+    let current_unix = now_unix.saturating_add(elapsed_secs);
 
     match outcome {
         Ok(()) => {
@@ -269,10 +299,18 @@ async fn run_single_sync_task(
                     task.id,
                     MAX_SYNC_RETRIES,
                     MAX_SYNC_RETRIES,
-                    now_unix,
+                    current_unix,
                     "session expired",
                 )
                 .await;
+            if matches!(
+                task.task_type,
+                SyncTaskType::LikeArtist | SyncTaskType::UnlikeArtist
+            ) {
+                let _ = db
+                    .clear_pending_artist_sync_status(&task.entity_id, provider)
+                    .await;
+            }
         }
         Err(ProviderError::RateLimited {
             retry_after_secs,
@@ -281,7 +319,7 @@ async fn run_single_sync_task(
             let next_retry_count = task.retry_count.saturating_add(1);
             let default_delay = 2u64.saturating_pow(next_retry_count.min(10));
             let delay = retry_after_secs.unwrap_or(default_delay);
-            let next_at = now_unix.saturating_add(i64::try_from(delay).unwrap_or(60));
+            let next_at = current_unix.saturating_add(i64::try_from(delay).unwrap_or(60));
             let msg = format!("rate limited by {provider}");
             let _ = db
                 .reschedule_or_fail_sync_task(
@@ -292,11 +330,21 @@ async fn run_single_sync_task(
                     &msg,
                 )
                 .await;
+            if next_retry_count >= MAX_SYNC_RETRIES
+                && matches!(
+                    task.task_type,
+                    SyncTaskType::LikeArtist | SyncTaskType::UnlikeArtist
+                )
+            {
+                let _ = db
+                    .clear_pending_artist_sync_status(&task.entity_id, provider)
+                    .await;
+            }
         }
         Err(err) => {
             let next_retry_count = task.retry_count.saturating_add(1);
             let delay = 2u64.saturating_pow(next_retry_count.min(10));
-            let next_at = now_unix.saturating_add(i64::try_from(delay).unwrap_or(60));
+            let next_at = current_unix.saturating_add(i64::try_from(delay).unwrap_or(60));
             let _ = db
                 .reschedule_or_fail_sync_task(
                     task.id,
@@ -306,8 +354,42 @@ async fn run_single_sync_task(
                     &err.to_string(),
                 )
                 .await;
+            if next_retry_count >= MAX_SYNC_RETRIES
+                && matches!(
+                    task.task_type,
+                    SyncTaskType::LikeArtist | SyncTaskType::UnlikeArtist
+                )
+            {
+                let _ = db
+                    .clear_pending_artist_sync_status(&task.entity_id, task.target_provider)
+                    .await;
+            }
         }
     }
+}
+
+async fn sync_track_task(
+    db: &Database,
+    adapter: &dyn MusicProvider,
+    track_id: &str,
+    liked: bool,
+) -> Result<(), ProviderError> {
+    let provider = adapter.id();
+    let tracks = match db.get_tracks_by_ids(&[track_id.to_owned()]).await {
+        Ok(list) => list,
+        Err(_) => return Ok(()),
+    };
+    let Some(track) = tracks.into_iter().next() else {
+        return Ok(());
+    };
+    let Some(source) = track
+        .sources
+        .iter()
+        .find(|s| s.provider == provider && s.is_available)
+    else {
+        return Ok(());
+    };
+    adapter.set_track_like(&source.external_id, liked).await
 }
 
 fn is_placeholder_artist_id(external_id: &str) -> bool {
@@ -323,8 +405,15 @@ async fn sync_artist_task(
     liked: bool,
 ) -> Result<(), ProviderError> {
     let provider = adapter.id();
-    let Ok(artist) = db.get_artist(artist_id).await else {
-        return Ok(());
+    let artist = match db.get_artist(artist_id).await {
+        Ok(a) => a,
+        Err(crate::error::StorageError::NotFound { .. }) => return Ok(()),
+        Err(err) => {
+            return Err(ProviderError::InvalidResponse {
+                provider,
+                details: format!("db read error: {err}"),
+            });
+        }
     };
 
     let real_source = artist
@@ -346,6 +435,9 @@ async fn sync_artist_task(
     }
 
     if !liked {
+        let _ = db
+            .clear_pending_artist_sync_status(artist_id, provider)
+            .await;
         return Ok(());
     }
 
@@ -580,6 +672,10 @@ mod tests {
             .await
             .expect("unlike succeeds");
         assert!(!unliked.is_liked);
+        let prog = process_sync_queue_batch(&db, &registry, i64::MAX)
+            .await
+            .expect("drain track unlike queue");
+        assert_eq!(prog.pending, 0);
         assert!(like_called.load(Ordering::SeqCst));
     }
 

@@ -134,12 +134,37 @@ impl PlayerController {
         start_index: usize,
         preferred_provider: Option<ProviderId>,
     ) -> Result<PlayerStateDto, PlayerError> {
+        self.play_tracks_with_preferences(
+            sink,
+            registry,
+            tracks,
+            start_index,
+            preferred_provider,
+            HashMap::new(),
+        )
+        .await
+    }
+
+    /// Loads a queue of canonical tracks with optional per-track preferred provider overrides.
+    pub async fn play_tracks_with_preferences(
+        &mut self,
+        sink: &dyn AudioSink,
+        registry: &ProviderRegistry,
+        tracks: Vec<CanonicalTrack>,
+        start_index: usize,
+        preferred_provider: Option<ProviderId>,
+        per_track_preferences: HashMap<String, ProviderId>,
+    ) -> Result<PlayerStateDto, PlayerError> {
         if tracks.is_empty() || start_index >= tracks.len() {
             return Err(PlayerError::InvalidQueue(
                 "queue is empty or start_index is out of bounds".to_owned(),
             ));
         }
 
+        self.preferred_overrides.clear();
+        for (tid, prov) in per_track_preferences {
+            self.preferred_overrides.insert(tid, prov);
+        }
         if let Some(pref) = preferred_provider {
             self.preferred_overrides
                 .insert(tracks[start_index].id.clone(), pref);
@@ -152,7 +177,7 @@ impl PlayerController {
         self.state.fallback_notice = None;
         self.prebuffered.clear();
 
-        self.start_current_track(sink, registry).await
+        self.start_current_track(sink, registry, None).await
     }
 
     /// Manually selects a preferred source for `track_id` and restarts playback if active.
@@ -165,6 +190,7 @@ impl PlayerController {
     ) -> Result<PlayerStateDto, PlayerError> {
         self.preferred_overrides
             .insert(track_id.to_owned(), provider);
+        self.prebuffered.retain(|(tid, _), _| tid != track_id);
         let is_current = self
             .state
             .current_track
@@ -173,18 +199,28 @@ impl PlayerController {
         if is_current {
             self.state.position_ms = 0;
             self.state.fallback_notice = None;
-            return self.start_current_track(sink, registry).await;
+            return self.start_current_track(sink, registry, None).await;
         }
         Ok(self.state.clone())
     }
 
-    /// Toggles between `Playing` and `Paused`.
+    /// Stops playback cleanly and resets active stream/webPlayback handles while keeping the queue.
+    pub async fn stop(&mut self, sink: &dyn AudioSink) -> Result<PlayerStateDto, PlayerError> {
+        let _ = sink.stop().await;
+        self.state.status = PlaybackStatus::Stopped;
+        self.state.position_ms = 0;
+        self.state.active_stream_url = None;
+        self.state.web_playback = None;
+        Ok(self.state.clone())
+    }
+
+    /// Toggles between `Playing` and `Paused` (and can restart a `Stopped` track if registry is given).
     pub async fn toggle_pause(
         &mut self,
         sink: &dyn AudioSink,
     ) -> Result<PlayerStateDto, PlayerError> {
         match self.state.status {
-            PlaybackStatus::Playing => {
+            PlaybackStatus::Playing | PlaybackStatus::Buffering => {
                 sink.pause().await?;
                 self.state.status = PlaybackStatus::Paused;
             }
@@ -192,13 +228,42 @@ impl PlayerController {
                 sink.resume().await?;
                 self.state.status = PlaybackStatus::Playing;
             }
-            PlaybackStatus::Stopped | PlaybackStatus::Buffering => {
+            PlaybackStatus::Stopped => {
                 return Err(PlayerError::InvalidQueue(
                     "nothing is loaded to pause or resume".to_owned(),
                 ));
             }
         }
         Ok(self.state.clone())
+    }
+
+    /// Toggles play/pause, restarting the current queued track if currently `Stopped`.
+    pub async fn toggle_pause_or_restart(
+        &mut self,
+        sink: &dyn AudioSink,
+        registry: &ProviderRegistry,
+    ) -> Result<PlayerStateDto, PlayerError> {
+        if self.state.status == PlaybackStatus::Stopped && self.state.current_index.is_some() {
+            self.state.position_ms = 0;
+            self.state.fallback_notice = None;
+            return self.start_current_track(sink, registry, None).await;
+        }
+        self.toggle_pause(sink).await
+    }
+
+    /// Reports a runtime playback failure for `failed_provider` (e.g. WebView/IFrame error)
+    /// and attempts automatic fallback to the next available source for the current track.
+    pub async fn report_runtime_failure(
+        &mut self,
+        sink: &dyn AudioSink,
+        registry: &ProviderRegistry,
+        failed_provider: ProviderId,
+    ) -> Result<PlayerStateDto, PlayerError> {
+        if self.state.current_index.is_none() {
+            return Err(PlayerError::InvalidQueue("no active track".to_owned()));
+        }
+        self.start_current_track(sink, registry, Some(failed_provider))
+            .await
     }
 
     /// Advances to the next track in the queue (if available) and starts playback.
@@ -214,18 +279,13 @@ impl PlayerController {
         };
         let next_idx = idx + 1;
         if next_idx >= self.state.queue_tracks.len() {
-            let _ = sink.stop().await;
-            self.state.status = PlaybackStatus::Stopped;
-            self.state.position_ms = 0;
-            self.state.active_stream_url = None;
-            self.state.web_playback = None;
-            return Ok(self.state.clone());
+            return self.stop(sink).await;
         }
 
         self.state.current_index = Some(next_idx);
         self.state.position_ms = 0;
         self.state.fallback_notice = None;
-        self.start_current_track(sink, registry).await
+        self.start_current_track(sink, registry, None).await
     }
 
     /// Returns to the previous track in the queue (or restarts if past 3 seconds).
@@ -247,7 +307,7 @@ impl PlayerController {
         self.state.current_index = Some(idx - 1);
         self.state.position_ms = 0;
         self.state.fallback_notice = None;
-        self.start_current_track(sink, registry).await
+        self.start_current_track(sink, registry, None).await
     }
 
     /// Seeks playback to `position_ms`.
@@ -303,24 +363,39 @@ impl PlayerController {
             .any(|(tid, _)| tid == &next_track.id)
     }
 
-    /// Pre-resolves the stream payload for the next queued track into `self.prebuffered`.
-    pub async fn prebuffer_next(&mut self, registry: &ProviderRegistry) -> bool {
-        let Some(idx) = self.state.current_index else {
-            return false;
-        };
-        let Some(next_track) = self.state.queue_tracks.get(idx + 1).cloned() else {
-            return false;
-        };
+    /// Returns the next track ID and ordered source candidates for lock-free pre-buffering.
+    #[must_use]
+    pub fn next_prebuffer_plan(&self) -> Option<(String, Vec<TrackSourceInfo>)> {
+        let idx = self.state.current_index?;
+        let next_track = self.state.queue_tracks.get(idx + 1)?;
         let pref = self
             .preferred_overrides
             .get(&next_track.id)
             .copied()
             .or(self.global_preferred_provider);
-        let candidates = ordered_sources(&next_track, pref);
+        let candidates = ordered_sources(next_track, pref);
+        Some((next_track.id.clone(), candidates))
+    }
+
+    /// Stores a pre-resolved stream payload for `(track_id, provider)`.
+    pub fn store_prebuffered(
+        &mut self,
+        track_id: String,
+        provider: ProviderId,
+        payload: StreamPayload,
+    ) {
+        self.prebuffered.insert((track_id, provider), payload);
+    }
+
+    /// Pre-resolves the stream payload for the next queued track into `self.prebuffered`.
+    pub async fn prebuffer_next(&mut self, registry: &ProviderRegistry) -> bool {
+        let Some((next_track_id, candidates)) = self.next_prebuffer_plan() else {
+            return false;
+        };
         for src in candidates {
             if self
                 .prebuffered
-                .contains_key(&(next_track.id.clone(), src.provider))
+                .contains_key(&(next_track_id.clone(), src.provider))
             {
                 return true;
             }
@@ -329,7 +404,7 @@ impl PlayerController {
             };
             if let Ok(payload) = adapter.get_stream(&src.external_id).await {
                 self.prebuffered
-                    .insert((next_track.id.clone(), src.provider), payload);
+                    .insert((next_track_id.clone(), src.provider), payload);
                 return true;
             }
         }
@@ -340,6 +415,7 @@ impl PlayerController {
         &mut self,
         sink: &dyn AudioSink,
         registry: &ProviderRegistry,
+        skip_provider: Option<ProviderId>,
     ) -> Result<PlayerStateDto, PlayerError> {
         let Some(idx) = self.state.current_index else {
             return Err(PlayerError::InvalidQueue(
@@ -357,13 +433,21 @@ impl PlayerController {
             .get(&track.id)
             .copied()
             .or(self.global_preferred_provider);
-        let candidates = ordered_sources(&track, preferred);
+        let candidates: Vec<TrackSourceInfo> = ordered_sources(&track, preferred)
+            .into_iter()
+            .filter(|s| skip_provider != Some(s.provider))
+            .collect();
         if candidates.is_empty() {
             let _ = sink.stop().await;
+            self.state.status = PlaybackStatus::Stopped;
+            self.state.current_track = Some(track.clone());
+            self.state.active_provider = None;
+            self.state.active_stream_url = None;
+            self.state.web_playback = None;
             return Err(PlayerError::NoPlayableSource { track_id: track.id });
         }
 
-        let mut first_failed: Option<ProviderId> = None;
+        let mut first_failed: Option<ProviderId> = skip_provider;
         for src in candidates {
             let Some(adapter) = registry.get(src.provider) else {
                 first_failed.get_or_insert(src.provider);
@@ -390,7 +474,7 @@ impl PlayerController {
 
             match payload {
                 StreamPayload::DirectUrl { .. } => {
-                    sink.set_volume(self.state.volume).await?;
+                    let _ = sink.set_volume(self.state.volume).await;
                     match sink.play_direct(&payload).await {
                         Ok(maybe_proxy_url) => {
                             self.state.status = PlaybackStatus::Playing;
@@ -448,6 +532,7 @@ impl PlayerController {
 
         let _ = sink.stop().await;
         self.state.status = PlaybackStatus::Stopped;
+        self.state.current_track = Some(track.clone());
         self.state.active_provider = None;
         self.state.active_stream_url = None;
         self.state.web_playback = None;

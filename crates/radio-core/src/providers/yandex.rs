@@ -226,33 +226,49 @@ impl MusicProvider for YandexMusicProvider {
         let best = info_list
             .result
             .into_iter()
-            .filter(|d| d.direct_url.is_some() || !d.download_info_url.is_empty())
+            .filter(|d| {
+                d.direct_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+                    || !d.download_info_url.trim().is_empty()
+            })
             .max_by_key(|d| d.bitrate_in_kbps)
             .ok_or_else(|| ProviderError::StreamUnavailable {
                 provider: ProviderId::Yandex,
                 reason: "no download-info variants returned".to_owned(),
             })?;
 
-        let stream_url = match best.direct_url {
-            Some(url) if !url.trim().is_empty() => url,
-            _ => {
-                let xml_resp = self
-                    .client
-                    .get(&best.download_info_url)
-                    .header("Authorization", Self::auth_header(token))
-                    .send()
-                    .await?;
-                let xml_body = ensure_success(ProviderId::Yandex, xml_resp)
-                    .await?
-                    .text()
-                    .await
-                    .map_err(|err| ProviderError::InvalidResponse {
-                        provider: ProviderId::Yandex,
-                        details: format!("failed to read download-info XML: {err}"),
-                    })?;
-                build_yandex_signed_stream_url(&xml_body)?
-            }
-        };
+        let stream_url =
+            match best.direct_url {
+                Some(url) if !url.trim().is_empty() => url,
+                _ => {
+                    let parsed_info_url = reqwest::Url::parse(best.download_info_url.trim())
+                        .map_err(|err| ProviderError::InvalidResponse {
+                            provider: ProviderId::Yandex,
+                            details: format!("invalid download-info URL: {err}"),
+                        })?;
+                    let mut xml_req = self.client.get(parsed_info_url.clone());
+                    let is_trusted_host = parsed_info_url.host_str().is_some_and(|h| {
+                        h.ends_with(".yandex.net")
+                            || h.ends_with(".yandex.ru")
+                            || h == "127.0.0.1"
+                            || h == "localhost"
+                    });
+                    if is_trusted_host {
+                        xml_req = xml_req.header("Authorization", Self::auth_header(token));
+                    }
+                    let xml_resp = xml_req.send().await?;
+                    let xml_body = ensure_success(ProviderId::Yandex, xml_resp)
+                        .await?
+                        .text()
+                        .await
+                        .map_err(|err| ProviderError::InvalidResponse {
+                            provider: ProviderId::Yandex,
+                            details: format!("failed to read download-info XML: {err}"),
+                        })?;
+                    build_yandex_signed_stream_url(&xml_body)?
+                }
+            };
 
         Ok(StreamPayload::DirectUrl {
             url: stream_url,
@@ -459,11 +475,18 @@ struct YandexArtistRef {
 }
 
 #[derive(Debug, Deserialize)]
+struct YandexArtistCover {
+    uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct YandexArtist {
     id: serde_json::Value,
-    name: String,
+    #[serde(default)]
+    name: Option<String>,
     cover_uri: Option<String>,
+    cover: Option<YandexArtistCover>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -480,6 +503,19 @@ fn json_id_to_string(val: serde_json::Value) -> String {
     match val {
         serde_json::Value::String(s) => s,
         other => other.to_string(),
+    }
+}
+
+fn format_yandex_cover_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sized = trimmed.replace("%%", "400x400");
+    if sized.starts_with("https://") || sized.starts_with("http://") {
+        Some(sized)
+    } else {
+        Some(format!("https://{}", sized.trim_start_matches('/')))
     }
 }
 
@@ -536,9 +572,7 @@ impl From<YandexTrack> for ExternalTrack {
             .map(|a| a.name)
             .collect::<Vec<_>>()
             .join(", ");
-        let cover_url = item
-            .cover_uri
-            .map(|u| format!("https://{}", u.replace("%%", "400x400")));
+        let cover_url = format_yandex_cover_url(item.cover_uri);
         Self {
             provider: ProviderId::Yandex,
             external_id: json_id_to_string(item.id),
@@ -555,13 +589,12 @@ impl From<YandexTrack> for ExternalTrack {
 
 impl From<YandexArtist> for ExternalArtist {
     fn from(item: YandexArtist) -> Self {
-        let avatar_url = item
-            .cover_uri
-            .map(|u| format!("https://{}", u.replace("%%", "400x400")));
+        let raw_cover = item.cover_uri.or_else(|| item.cover.and_then(|c| c.uri));
+        let avatar_url = format_yandex_cover_url(raw_cover);
         Self {
             provider: ProviderId::Yandex,
             external_id: json_id_to_string(item.id),
-            name: item.name,
+            name: item.name.unwrap_or_default(),
             avatar_url,
             sample_titles: Vec::new(),
         }

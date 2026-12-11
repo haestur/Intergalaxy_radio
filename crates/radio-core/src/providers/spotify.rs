@@ -180,7 +180,14 @@ impl MusicProvider for SpotifyProvider {
         let parsed: SpotifySearchTracksResponse = decode_json(ProviderId::Spotify, resp).await?;
         Ok(parsed
             .tracks
-            .map(|p| p.items.into_iter().map(Into::into).collect())
+            .map(|p| {
+                p.items
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t.id.as_deref().is_some_and(|id| !id.is_empty()))
+                    .map(Into::into)
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -201,7 +208,7 @@ impl MusicProvider for SpotifyProvider {
         let parsed: SpotifySearchArtistsResponse = decode_json(ProviderId::Spotify, resp).await?;
         Ok(parsed
             .artists
-            .map(|p| p.items.into_iter().map(Into::into).collect())
+            .map(|p| p.items.into_iter().flatten().map(Into::into).collect())
             .unwrap_or_default())
     }
 
@@ -223,7 +230,7 @@ impl MusicProvider for SpotifyProvider {
         }
         Ok(StreamPayload::WebPlayback {
             provider: ProviderId::Spotify,
-            external_id: track.id,
+            external_id: track.id.unwrap_or_else(|| external_id.to_owned()),
             access_token: token.to_owned(),
         })
     }
@@ -264,45 +271,57 @@ impl MusicProvider for SpotifyProvider {
         let creds = require_credentials(self.secrets.as_ref(), ProviderId::Spotify).await?;
         let token = require_access_token(ProviderId::Spotify, &creds)?;
 
-        let mut tracks_url = join_url(ProviderId::Spotify, &self.api_base, "v1/me/tracks")?;
-        tracks_url.query_pairs_mut().append_pair("limit", "50");
-        let tracks_resp = self
-            .client
-            .get(tracks_url)
-            .bearer_auth(token)
-            .send()
-            .await?;
-        let saved_tracks: SpotifySavedTracksResponse =
-            decode_json(ProviderId::Spotify, tracks_resp).await?;
+        let mut liked_tracks = Vec::new();
+        let mut next_tracks_url: Option<String> = {
+            let mut u = join_url(ProviderId::Spotify, &self.api_base, "v1/me/tracks")?;
+            u.query_pairs_mut().append_pair("limit", "50");
+            Some(u.to_string())
+        };
+        for _ in 0..10 {
+            let Some(url_str) = next_tracks_url.take() else {
+                break;
+            };
+            let tracks_resp = self.client.get(&url_str).bearer_auth(token).send().await?;
+            let saved_tracks: SpotifySavedTracksResponse =
+                decode_json(ProviderId::Spotify, tracks_resp).await?;
+            for entry in saved_tracks.items {
+                if let Some(track_item) = entry.track {
+                    if track_item.id.as_deref().is_some_and(|id| !id.is_empty()) {
+                        let mut track: ExternalTrack = track_item.into();
+                        track.is_liked = true;
+                        liked_tracks.push(track);
+                    }
+                }
+            }
+            next_tracks_url = saved_tracks.next;
+        }
 
-        let mut artists_url = join_url(ProviderId::Spotify, &self.api_base, "v1/me/following")?;
-        artists_url
-            .query_pairs_mut()
-            .append_pair("type", "artist")
-            .append_pair("limit", "50");
-        let artists_resp = self
-            .client
-            .get(artists_url)
-            .bearer_auth(token)
-            .send()
-            .await?;
-        let followed_artists: SpotifySearchArtistsResponse =
-            decode_json(ProviderId::Spotify, artists_resp).await?;
+        let mut liked_artists = Vec::new();
+        let mut next_artists_url: Option<String> = {
+            let mut u = join_url(ProviderId::Spotify, &self.api_base, "v1/me/following")?;
+            u.query_pairs_mut()
+                .append_pair("type", "artist")
+                .append_pair("limit", "50");
+            Some(u.to_string())
+        };
+        for _ in 0..10 {
+            let Some(url_str) = next_artists_url.take() else {
+                break;
+            };
+            let artists_resp = self.client.get(&url_str).bearer_auth(token).send().await?;
+            let followed_artists: SpotifySearchArtistsResponse =
+                decode_json(ProviderId::Spotify, artists_resp).await?;
+            if let Some(paging) = followed_artists.artists {
+                for artist in paging.items.into_iter().flatten() {
+                    liked_artists.push(artist.into());
+                }
+                next_artists_url = paging.next;
+            }
+        }
 
         Ok(UserLibrarySnapshot {
-            liked_tracks: saved_tracks
-                .items
-                .into_iter()
-                .map(|entry| {
-                    let mut track: ExternalTrack = entry.track.into();
-                    track.is_liked = true;
-                    track
-                })
-                .collect(),
-            liked_artists: followed_artists
-                .artists
-                .map(|a| a.items.into_iter().map(Into::into).collect())
-                .unwrap_or_default(),
+            liked_tracks,
+            liked_artists,
         })
     }
 }
@@ -313,10 +332,22 @@ struct SpotifyProfile {
     display_name: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct SpotifyTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for SpotifyTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpotifyTokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,25 +362,32 @@ struct SpotifySearchArtistsResponse {
 
 #[derive(Debug, Deserialize)]
 struct SpotifySavedTracksResponse {
+    #[serde(default)]
     items: Vec<SpotifySavedTrackEntry>,
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SpotifySavedTrackEntry {
-    track: SpotifyTrackItem,
+    track: Option<SpotifyTrackItem>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SpotifyPaging<T> {
-    items: Vec<T>,
+    #[serde(default = "Vec::new")]
+    items: Vec<Option<T>>,
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct SpotifyTrackItem {
-    id: String,
+    id: Option<String>,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     duration_ms: u64,
     is_playable: Option<bool>,
+    #[serde(default)]
     artists: Vec<SpotifySimpleArtist>,
     album: Option<SpotifySimpleAlbum>,
     external_ids: Option<SpotifyExternalIds>,
@@ -397,7 +435,7 @@ impl From<SpotifyTrackItem> for ExternalTrack {
         let isrc = item.external_ids.and_then(|ids| ids.isrc);
         Self {
             provider: ProviderId::Spotify,
-            external_id: item.id,
+            external_id: item.id.unwrap_or_default(),
             isrc,
             title: item.name,
             artist_names,

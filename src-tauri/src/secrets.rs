@@ -178,16 +178,43 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         std::fs::create_dir_all(parent)
             .map_err(|e| StorageError::SecretStore(format!("create vault dir failed: {e}")))?;
     }
-    std::fs::write(path, bytes)
-        .map_err(|e| StorageError::SecretStore(format!("write vault file failed: {e}")))?;
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| StorageError::SecretStore(format!("chmod 0600 failed: {e}")))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| StorageError::SecretStore(format!("create temp vault failed: {e}")))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                StorageError::SecretStore(format!("write temp vault failed: {e}"))
+            })?;
     }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, bytes).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            StorageError::SecretStore(format!("write temp vault failed: {e}"))
+        })?;
+    }
+
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        StorageError::SecretStore(format!("atomic vault rename failed: {e}"))
+    })?;
     Ok(())
 }
 
@@ -311,7 +338,10 @@ mod desktop {
         ) -> Result<(), StorageError> {
             let account = EncryptedVaultStore::slot_key(provider, key);
             match Self::keyring_set(account, value.to_owned()).await {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let _ = self.fallback.delete_secret(provider, key).await;
+                    Ok(())
+                }
                 Err(err) => {
                     warn!(error = %err, "OS keyring unavailable; using encrypted vault fallback");
                     self.fallback.set_secret(provider, key, value).await
@@ -321,7 +351,9 @@ mod desktop {
 
         async fn delete_secret(&self, provider: ProviderId, key: &str) -> Result<(), StorageError> {
             let account = EncryptedVaultStore::slot_key(provider, key);
-            let _ = Self::keyring_delete(account).await;
+            if let Err(err) = Self::keyring_delete(account).await {
+                warn!(error = %err, "OS keyring delete failed; removing vault fallback entry");
+            }
             self.fallback.delete_secret(provider, key).await
         }
 
@@ -336,7 +368,13 @@ mod desktop {
         async fn set_app_secret(&self, key: &str, value: &str) -> Result<(), StorageError> {
             let account = EncryptedVaultStore::app_slot_key(key);
             match Self::keyring_set(account, value.to_owned()).await {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    let _ = self
+                        .fallback
+                        .delete_slot(EncryptedVaultStore::app_slot_key(key))
+                        .await;
+                    Ok(())
+                }
                 Err(err) => {
                     warn!(error = %err, "OS keyring unavailable; using encrypted vault fallback");
                     self.fallback.set_app_secret(key, value).await

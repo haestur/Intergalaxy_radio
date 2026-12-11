@@ -80,4 +80,61 @@ describe("ConnectionsPage", () => {
     connectSpy.mockRestore();
     prefSpy.mockRestore();
   });
+
+  it("auto-extracts access_token from pasted redirect URL and headers from Copy as cURL", async () => {
+    const connectSpy = vi
+      .spyOn(tauriApi, "connectProvider")
+      .mockImplementation(async (provider) => ({
+        id: `acc-${provider}`,
+        provider,
+        displayName: `User ${provider}`,
+        status: "active",
+        lastSyncAt: null,
+      }));
+
+    render(() => <ConnectionsPage />);
+
+    // Paste Yandex OAuth redirect URL with #access_token=...
+    const tokenButtons = screen.getAllByRole("button", { name: "Токен" });
+    fireEvent.click(tokenButtons[0]!);
+    const tokenInput = screen.getByPlaceholderText("Токен доступа");
+    fireEvent.input(tokenInput, {
+      target: {
+        value:
+          "https://music.yandex.ru/#access_token=y0_AgSmartToken123&expires_in=31536000",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await vi.waitFor(() => {
+      expect(connectSpy).toHaveBeenCalledWith("yandex", {
+        kind: "token",
+        accessToken: "y0_AgSmartToken123",
+        refreshToken: null,
+      });
+    });
+
+    // Paste YouTube Music Copy as cURL snippet
+    fireEvent.click(tokenButtons[2]!);
+    const ytInput = screen.getByPlaceholderText("Токен доступа");
+    fireEvent.input(ytInput, {
+      target: {
+        value:
+          "curl 'https://music.youtube.com/youtubei/v1/browse' -H 'Cookie: SAPISID=abc/def; SID=xyz' -H 'X-Goog-AuthUser: 0'",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+
+    await vi.waitFor(() => {
+      expect(connectSpy).toHaveBeenCalledWith("ytmusic", {
+        kind: "sessionHeaders",
+        headers: {
+          Cookie: "SAPISID=abc/def; SID=xyz",
+          "X-Goog-AuthUser": "0",
+        },
+      });
+    });
+
+    connectSpy.mockRestore();
+  });
 });

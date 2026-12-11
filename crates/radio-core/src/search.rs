@@ -142,6 +142,9 @@ pub async fn aggregated_search(
             Ok((pid, Err(err))) => {
                 warn!(provider = %pid, error = %err, "online artist search failed");
                 if let Some(d) = diag_map.get_mut(&pid) {
+                    if d.tracks_count == 0 {
+                        d.ok = false;
+                    }
                     d.error.get_or_insert_with(|| err.to_string());
                 }
             }
@@ -174,52 +177,56 @@ fn word_matches_query_token(word: &str, qt: &str) -> bool {
     qt.chars().count() >= 4 && word.starts_with(qt)
 }
 
-fn score_track_relevance(track: &CanonicalTrack, query: &str) -> (bool, i32) {
+fn score_track_relevance(track: &CanonicalTrack, query: &str) -> (bool, usize, i32) {
     let norm_q = normalize_label(query);
     if norm_q.is_empty() {
-        return (true, 0);
+        return (true, 1, 0);
     }
     let tr_q = transliterate_cyrillic(&norm_q);
-    let q_tokens: Vec<String> = norm_q.split_whitespace().map(str::to_owned).collect();
-    let tr_q_tokens: Vec<String> = tr_q.split_whitespace().map(str::to_owned).collect();
+    let q_pairs: Vec<(String, String)> = norm_q
+        .split_whitespace()
+        .map(|tok| (tok.to_owned(), transliterate_cyrillic(tok)))
+        .collect();
 
     let norm_title = normalize_label(&track.title);
     let tr_title = transliterate_cyrillic(&norm_title);
     let norm_artist = normalize_label(&track.artist_names);
     let tr_artist = transliterate_cyrillic(&norm_artist);
 
-    let title_words = tokenize_normalized(&track.title);
-    let tr_title_words = tokenize_normalized(&tr_title);
+    let title_words: Vec<String> = norm_title.split_whitespace().map(str::to_owned).collect();
+    let tr_title_words: Vec<String> = tr_title.split_whitespace().map(str::to_owned).collect();
     let mut combined_words = title_words.clone();
-    combined_words.extend(tokenize_normalized(&track.artist_names));
+    combined_words.extend(norm_artist.split_whitespace().map(str::to_owned));
     let mut tr_combined_words = tr_title_words.clone();
-    tr_combined_words.extend(tokenize_normalized(&tr_artist));
+    tr_combined_words.extend(tr_artist.split_whitespace().map(str::to_owned));
 
-    let all_in_title = q_tokens.iter().zip(tr_q_tokens.iter()).all(|(qt, tqt)| {
+    let all_in_title = q_pairs.iter().all(|(qt, tqt)| {
         title_words.iter().any(|w| word_matches_query_token(w, qt))
-            || tr_title_words
-                .iter()
-                .any(|w| word_matches_query_token(w, tqt))
+            || (!tqt.is_empty()
+                && tr_title_words
+                    .iter()
+                    .any(|w| word_matches_query_token(w, tqt)))
     });
-    let all_in_combined = q_tokens.iter().zip(tr_q_tokens.iter()).all(|(qt, tqt)| {
+    let all_in_combined = q_pairs.iter().all(|(qt, tqt)| {
         combined_words
             .iter()
             .any(|w| word_matches_query_token(w, qt))
-            || tr_combined_words
-                .iter()
-                .any(|w| word_matches_query_token(w, tqt))
+            || (!tqt.is_empty()
+                && tr_combined_words
+                    .iter()
+                    .any(|w| word_matches_query_token(w, tqt)))
     });
 
-    let matched_count = q_tokens
+    let matched_count = q_pairs
         .iter()
-        .zip(tr_q_tokens.iter())
         .filter(|(qt, tqt)| {
             combined_words
                 .iter()
                 .any(|w| word_matches_query_token(w, qt))
-                || tr_combined_words
-                    .iter()
-                    .any(|w| word_matches_query_token(w, tqt))
+                || (!tqt.is_empty()
+                    && tr_combined_words
+                        .iter()
+                        .any(|w| word_matches_query_token(w, tqt)))
         })
         .count();
 
@@ -239,7 +246,7 @@ fn score_track_relevance(track: &CanonicalTrack, query: &str) -> (bool, i32) {
     }
     score += i32::try_from(track.sources.len()).unwrap_or(0) * 20;
 
-    (all_in_combined, score)
+    (all_in_combined, matched_count, score)
 }
 
 fn filter_and_rank_tracks(tracks: Vec<CanonicalTrack>, query: &str) -> Vec<CanonicalTrack> {
@@ -247,26 +254,26 @@ fn filter_and_rank_tracks(tracks: Vec<CanonicalTrack>, query: &str) -> Vec<Canon
         return tracks;
     }
 
-    let mut scored: Vec<(bool, i32, CanonicalTrack)> = tracks
+    let mut scored: Vec<(bool, usize, i32, CanonicalTrack)> = tracks
         .into_iter()
         .map(|track| {
-            let (strict_match, score) = score_track_relevance(&track, query);
-            (strict_match, score, track)
+            let (strict_match, matched_count, score) = score_track_relevance(&track, query);
+            (strict_match, matched_count, score, track)
         })
         .collect();
 
-    let has_strict = scored.iter().any(|(strict, _, _)| *strict);
+    let has_strict = scored.iter().any(|(strict, _, _, _)| *strict);
     if has_strict {
-        scored.retain(|(strict, _, _)| *strict);
+        scored.retain(|(strict, _, _, _)| *strict);
     } else {
-        let has_any = scored.iter().any(|(_, score, _)| *score >= 40);
+        let has_any = scored.iter().any(|(_, matched, _, _)| *matched > 0);
         if has_any {
-            scored.retain(|(_, score, _)| *score >= 40);
+            scored.retain(|(_, matched, _, _)| *matched > 0);
         }
     }
 
-    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
-    scored.into_iter().map(|(_, _, track)| track).collect()
+    scored.sort_by_key(|a| std::cmp::Reverse(a.2));
+    scored.into_iter().map(|(_, _, _, track)| track).collect()
 }
 
 fn filter_and_rank_artists(artists: Vec<CanonicalArtist>, query: &str) -> Vec<CanonicalArtist> {

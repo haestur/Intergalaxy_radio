@@ -109,6 +109,12 @@ impl fmt::Debug for MasterCipher {
 impl MasterCipher {
     /// Loads the 256-bit master key from [`SecretStore`] or generates and stores one.
     pub async fn load_or_init(store: &dyn SecretStore) -> Result<Self, StorageError> {
+        static INIT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = INIT_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
         if let Some(encoded) = store.get_app_secret(APP_MASTER_KEY_SLOT).await? {
             let decoded = B64.decode(encoded.trim()).map_err(|err| {
                 StorageError::SecretStore(format!("invalid master key encoding: {err}"))
@@ -215,10 +221,19 @@ pub async fn clear_credentials(
 }
 
 /// Ephemeral in-memory [`SecretStore`] implementation for tests and local sandboxes.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct InMemorySecretStore {
     entries: RwLock<HashMap<(ProviderId, String), String>>,
     app_entries: RwLock<HashMap<String, String>>,
+}
+
+impl fmt::Debug for InMemorySecretStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemorySecretStore")
+            .field("entries", &"[REDACTED]")
+            .field("app_entries", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl InMemorySecretStore {

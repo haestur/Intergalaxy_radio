@@ -1,10 +1,11 @@
 import { createStore } from "solid-js/store";
-import { tauriApi } from "../api/tauri";
+import { extractAppErrorMessage, tauriApi } from "../api/tauri";
 import type {
   CanonicalArtist,
   CanonicalTrack,
   ExternalArtist,
   LibraryIndexedEvent,
+  LibrarySyncFinishedEvent,
   PlaylistDto,
   PlaylistItemDto,
   ProviderId,
@@ -46,6 +47,10 @@ const [libraryState, setLibraryState] = createStore<LibraryState>({
   error: null,
 });
 
+export function clearLibraryError(): void {
+  setLibraryState("error", null);
+}
+
 export async function loadInitialLibrary(): Promise<void> {
   setLibraryState("isLoading", true);
   setLibraryState("error", null);
@@ -63,7 +68,7 @@ export async function loadInitialLibrary(): Promise<void> {
   } catch (err) {
     setLibraryState(
       "error",
-      err instanceof Error ? err.message : "Не удалось загрузить медиатеку",
+      extractAppErrorMessage(err, "Не удалось загрузить медиатеку"),
     );
   } finally {
     setLibraryState("isLoading", false);
@@ -78,7 +83,7 @@ export async function syncLibrary(provider: ProviderId | null = null): Promise<v
   } catch (err) {
     setLibraryState(
       "error",
-      err instanceof Error ? err.message : "Не удалось запустить синхронизацию",
+      extractAppErrorMessage(err, "Не удалось запустить синхронизацию"),
     );
     setLibraryState("isSyncing", false);
   }
@@ -86,7 +91,6 @@ export async function syncLibrary(provider: ProviderId | null = null): Promise<v
 
 export async function applyLibraryIndexed(event: LibraryIndexedEvent): Promise<void> {
   setLibraryState("lastIndexed", event);
-  setLibraryState("isSyncing", false);
   try {
     const [likedTracks, artists] = await Promise.all([
       tauriApi.getLikedTracks(10000, 0),
@@ -95,6 +99,13 @@ export async function applyLibraryIndexed(event: LibraryIndexedEvent): Promise<v
     setLibraryState({ likedTracks, artists });
   } catch {
     // Keep partial state if reload fails cleanly.
+  }
+}
+
+export function applyLibrarySyncFinished(event: LibrarySyncFinishedEvent): void {
+  setLibraryState("isSyncing", false);
+  if (event.succeeded === 0 && event.failed > 0 && event.error) {
+    setLibraryState("error", `Синхронизация завершилась с ошибкой: ${event.error}`);
   }
 }
 
@@ -126,7 +137,7 @@ export async function toggleArtistLike(
   } catch (err) {
     setLibraryState(
       "error",
-      err instanceof Error ? err.message : "Не удалось лайкнуть артиста",
+      extractAppErrorMessage(err, "Не удалось лайкнуть артиста"),
     );
     return null;
   }
@@ -148,7 +159,7 @@ export async function linkArtistSource(
   } catch (err) {
     setLibraryState(
       "error",
-      err instanceof Error ? err.message : "Не удалось привязать источник",
+      extractAppErrorMessage(err, "Не удалось привязать источник"),
     );
     return null;
   }
@@ -162,15 +173,28 @@ export async function searchArtistCandidates(
 }
 
 export async function runSyncQueue(): Promise<void> {
-  const progress = await tauriApi.runSyncQueue();
-  await applySyncQueueProgress(progress);
+  try {
+    const progress = await tauriApi.runSyncQueue();
+    await applySyncQueueProgress(progress);
+  } catch (err) {
+    setLibraryState(
+      "error",
+      extractAppErrorMessage(err, "Не удалось обработать очередь синхронизации"),
+    );
+  }
 }
 
 export async function runSearch(query: string, includeOnline = false): Promise<void> {
   setLibraryState("isLoading", true);
+  setLibraryState("error", null);
   try {
     const result = await tauriApi.searchLibrary(query, includeOnline);
     setLibraryState("searchResult", result);
+  } catch (err) {
+    setLibraryState(
+      "error",
+      extractAppErrorMessage(err, "Не удалось выполнить поиск"),
+    );
   } finally {
     setLibraryState("isLoading", false);
   }
@@ -189,7 +213,7 @@ export async function toggleTrackLike(trackId: string, liked: boolean): Promise<
   } catch (err) {
     setLibraryState(
       "error",
-      err instanceof Error ? err.message : "Не удалось изменить лайк трека",
+      extractAppErrorMessage(err, "Не удалось изменить лайк трека"),
     );
   }
 }

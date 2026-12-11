@@ -78,15 +78,25 @@ impl MusicProvider for AppleMusicProvider {
             } => (access_token, refresh_token),
             AuthPayload::SessionHeaders { headers } => {
                 let user_token = headers
-                    .get("Music-User-Token")
-                    .or_else(|| headers.get("music-user-token"))
-                    .cloned()
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("music-user-token"))
+                    .map(|(_, v)| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
                     .ok_or(ProviderError::AuthExpired {
                         provider: ProviderId::Apple,
                     })?;
                 let dev_jwt = headers
-                    .get("Authorization")
-                    .map(|v| v.trim_start_matches("Bearer ").to_owned());
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| {
+                        let trimmed = v.trim();
+                        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                            trimmed[7..].trim().to_owned()
+                        } else {
+                            trimmed.to_owned()
+                        }
+                    })
+                    .filter(|v| !v.is_empty());
                 (user_token, dev_jwt)
             }
             AuthPayload::OAuthCode { .. } => {

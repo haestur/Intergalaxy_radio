@@ -21,7 +21,7 @@ use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 use crate::audio::HybridAudioSink;
-use crate::commands::{emit_player_state, maybe_prebuffer_next, AppState};
+use crate::commands::{emit_player_state, spawn_prebuffer_if_needed, AppState};
 use crate::os_media::{OsMediaAction, OsMediaBridge};
 use crate::secrets::PlatformSecretStore;
 
@@ -32,9 +32,6 @@ pub fn run() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let builder = tauri::Builder::default()
-        .on_page_load(|webview, payload| {
-            auth_browser::handle_global_page_load(webview, payload);
-        })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -119,6 +116,7 @@ pub fn run() {
             commands::player_seek,
             commands::player_set_volume,
             commands::player_report_progress,
+            commands::player_report_playback_error,
             commands::player_get_audio_diagnostic,
             commands::player_get_yt_embed_base,
         ]);
@@ -134,13 +132,14 @@ async fn run_os_media_loop(app: tauri::AppHandle, mut rx: mpsc::UnboundedReceive
         let mut guard = state.player.lock().await;
         let current_status = guard.state().status;
         let res = match action {
-            OsMediaAction::Play => {
-                if current_status == PlaybackStatus::Paused {
-                    guard.toggle_pause(&*state.audio_sink).await
-                } else {
-                    Ok(guard.state())
+            OsMediaAction::Play => match current_status {
+                PlaybackStatus::Paused | PlaybackStatus::Stopped => {
+                    guard
+                        .toggle_pause_or_restart(&*state.audio_sink, &state.providers)
+                        .await
                 }
-            }
+                PlaybackStatus::Playing | PlaybackStatus::Buffering => Ok(guard.state()),
+            },
             OsMediaAction::Pause => {
                 if matches!(
                     current_status,
@@ -151,7 +150,11 @@ async fn run_os_media_loop(app: tauri::AppHandle, mut rx: mpsc::UnboundedReceive
                     Ok(guard.state())
                 }
             }
-            OsMediaAction::Toggle => guard.toggle_pause(&*state.audio_sink).await,
+            OsMediaAction::Toggle => {
+                guard
+                    .toggle_pause_or_restart(&*state.audio_sink, &state.providers)
+                    .await
+            }
             OsMediaAction::Next => {
                 *state.last_prebuffer_track.lock().await = None;
                 guard.next(&*state.audio_sink, &state.providers).await
@@ -161,17 +164,7 @@ async fn run_os_media_loop(app: tauri::AppHandle, mut rx: mpsc::UnboundedReceive
                 guard.previous(&*state.audio_sink, &state.providers).await
             }
             OsMediaAction::SeekTo(ms) => guard.seek(&*state.audio_sink, ms).await,
-            OsMediaAction::Stop => {
-                let _ = AudioSink::stop(&*state.audio_sink).await;
-                if matches!(
-                    current_status,
-                    PlaybackStatus::Playing | PlaybackStatus::Buffering
-                ) {
-                    guard.toggle_pause(&*state.audio_sink).await
-                } else {
-                    Ok(guard.state())
-                }
-            }
+            OsMediaAction::Stop => guard.stop(&*state.audio_sink).await,
         };
         match res {
             Ok(dto) => emit_player_state(&app, &state.os_media, &dto),
@@ -198,6 +191,30 @@ async fn run_playback_ticker(
         }
 
         let state = app.state::<AppState>();
+
+        #[cfg(target_os = "android")]
+        if let Some(android_err) = android_media::consume_error() {
+            warn!("Android MediaPlayer runtime error: {android_err}");
+            let mut guard = state.player.lock().await;
+            let active_provider = guard.state().active_provider;
+            if let Some(failed_provider) = active_provider {
+                last_emitted_pos = None;
+                *state.last_prebuffer_track.lock().await = None;
+                match guard
+                    .report_runtime_failure(&*state.audio_sink, &state.providers, failed_provider)
+                    .await
+                {
+                    Ok(dto) => emit_player_state(&app, &state.os_media, &dto),
+                    Err(err) => {
+                        warn!("Android runtime fallback failed: {err}");
+                        let dto = guard.state();
+                        emit_player_state(&app, &state.os_media, &dto);
+                    }
+                }
+            }
+            continue;
+        }
+
         let Ok(mut guard) = state.player.try_lock() else {
             continue;
         };
@@ -222,14 +239,38 @@ async fn run_playback_ticker(
 
         if let Some(pos) = state.audio_sink.position_ms().await {
             guard.update_position(pos);
-            maybe_prebuffer_next(&state, &mut guard).await;
+            let prebuffer_plan = if guard.should_prebuffer() {
+                guard
+                    .state()
+                    .current_track
+                    .map(|t| t.id)
+                    .zip(guard.next_prebuffer_plan())
+            } else {
+                None
+            };
             let should_emit = match last_emitted_pos {
                 None => true,
                 Some(prev) => pos.abs_diff(prev) >= 900,
             };
-            if should_emit {
+            let dto_to_emit = if should_emit {
                 last_emitted_pos = Some(pos);
-                let dto = guard.state();
+                Some(guard.state())
+            } else {
+                None
+            };
+            drop(guard);
+
+            if let Some((current_track_id, (next_track_id, candidates))) = prebuffer_plan {
+                spawn_prebuffer_if_needed(
+                    &app,
+                    &state,
+                    current_track_id,
+                    next_track_id,
+                    candidates,
+                )
+                .await;
+            }
+            if let Some(dto) = dto_to_emit {
                 emit_player_state(&app, &state.os_media, &dto);
             }
         }

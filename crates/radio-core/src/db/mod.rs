@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::str::FromStr;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
@@ -103,10 +102,11 @@ impl Database {
     /// Opens or creates a file-backed SQLite database with WAL mode and foreign keys enabled,
     /// then applies pending migrations.
     pub async fn connect(path: &Path) -> Result<Self, StorageError> {
-        let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
-            .map_err(StorageError::Database)?
+        let options = SqliteConnectOptions::new()
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(std::time::Duration::from_secs(5))
             .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()
@@ -115,6 +115,9 @@ impl Database {
             .await?;
 
         MIGRATOR.run(&pool).await?;
+        let _ = sqlx::query("UPDATE sync_queue SET status = 'pending' WHERE status = 'processing'")
+            .execute(&pool)
+            .await;
         Ok(Self { pool })
     }
 
@@ -849,14 +852,89 @@ impl Database {
         if norm.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{}%", artist_name.trim());
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT title FROM tracks WHERE artist_names LIKE ? LIMIT ?")
-                .bind(pattern)
-                .bind(i64::from(limit.clamp(1, 20)))
-                .fetch_all(&self.pool)
-                .await?;
+        let escaped = artist_name
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT title FROM tracks WHERE artist_names LIKE ? ESCAPE '\\' LIMIT ?",
+        )
+        .bind(pattern)
+        .bind(i64::from(limit.clamp(1, 20)))
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(|(t,)| t).collect())
+    }
+
+    /// Enqueues or refreshes a pending task in `sync_queue` without overwriting an active
+    /// `processing` row (inserts a new pending row if one is currently in flight).
+    pub async fn enqueue_sync_task(
+        &self,
+        task_type: SyncTaskType,
+        entity_id: &str,
+        provider: ProviderId,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        let p_str = provider.as_str();
+        let existing_pending: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM sync_queue
+             WHERE entity_id = ? AND target_provider = ? AND status = 'pending'",
+        )
+        .bind(entity_id)
+        .bind(p_str)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some((task_id,)) = existing_pending {
+            sqlx::query(
+                "UPDATE sync_queue
+                 SET task_type = ?, retry_count = 0, next_retry_at = 0, error_message = NULL
+                 WHERE id = ? AND status = 'pending'",
+            )
+            .bind(task_type.as_str())
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO sync_queue
+                 (task_type, entity_id, target_provider, status, retry_count, next_retry_at, created_at)
+                 VALUES (?, ?, ?, 'pending', 0, 0, ?)",
+            )
+            .bind(task_type.as_str())
+            .bind(entity_id)
+            .bind(p_str)
+            .bind(now_unix)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Resets a stuck `'pending'` artist source sync status back to `'not_found'` (for
+    /// placeholders) or `'synced'` (for linked sources).
+    pub async fn clear_pending_artist_sync_status(
+        &self,
+        artist_id: &str,
+        provider: ProviderId,
+    ) -> Result<(), StorageError> {
+        let p_str = provider.as_str();
+        sqlx::query(
+            "UPDATE artist_sources
+             SET sync_status = CASE
+                 WHEN external_id LIKE 'unlinked:%' THEN 'not_found'
+                 WHEN external_id LIKE 'manual:%' THEN 'needs_manual_link'
+                 ELSE 'synced'
+             END
+             WHERE artist_id = ? AND provider = ? AND sync_status = 'pending'",
+        )
+        .bind(artist_id)
+        .bind(p_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Updates an artist's local like state and atomically enqueues cross-provider sync jobs.
@@ -897,22 +975,21 @@ impl Database {
             .execute(&mut *tx)
             .await?;
 
-            let existing: Option<(i64,)> = sqlx::query_as(
+            let existing_pending: Option<(i64,)> = sqlx::query_as(
                 "SELECT id FROM sync_queue
-                 WHERE entity_id = ? AND target_provider = ?
-                   AND status IN ('pending', 'processing')",
+                 WHERE entity_id = ? AND target_provider = ? AND status = 'pending'",
             )
             .bind(artist_id)
             .bind(p_str)
             .fetch_optional(&mut *tx)
             .await?;
 
-            if let Some((task_id,)) = existing {
+            if let Some((task_id,)) = existing_pending {
                 sqlx::query(
                     "UPDATE sync_queue
-                     SET task_type = ?, status = 'pending', retry_count = 0,
+                     SET task_type = ?, retry_count = 0,
                          next_retry_at = 0, error_message = NULL
-                     WHERE id = ?",
+                     WHERE id = ? AND status = 'pending'",
                 )
                 .bind(task_type.as_str())
                 .bind(task_id)
@@ -1027,10 +1104,12 @@ impl Database {
                     StorageError::InvalidData(format!("unknown provider `{}`", row.target_provider))
                 })?;
 
-            sqlx::query("UPDATE sync_queue SET status = 'processing' WHERE id = ?")
-                .bind(row.id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE sync_queue SET status = 'processing' WHERE id = ? AND status = 'pending'",
+            )
+            .bind(row.id)
+            .execute(&mut *tx)
+            .await?;
 
             claimed.push(SyncQueueTask {
                 id: row.id,
@@ -1047,10 +1126,13 @@ impl Database {
 
     /// Marks a `sync_queue` task as completed (`done`).
     pub async fn complete_sync_task(&self, task_id: i64) -> Result<(), StorageError> {
-        sqlx::query("UPDATE sync_queue SET status = 'done', error_message = NULL WHERE id = ?")
-            .bind(task_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sync_queue SET status = 'done', error_message = NULL
+             WHERE id = ? AND status = 'processing'",
+        )
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1071,7 +1153,7 @@ impl Database {
         sqlx::query(
             "UPDATE sync_queue
              SET status = ?, retry_count = ?, next_retry_at = ?, error_message = ?
-             WHERE id = ?",
+             WHERE id = ? AND status = 'processing'",
         )
         .bind(new_status)
         .bind(i64::from(next_retry_count))
@@ -1146,11 +1228,19 @@ impl Database {
         if track_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows: Vec<TrackRow> = sqlx::query_as(
-            "SELECT id, isrc, title, artist_names, duration_ms, cover_url, is_liked FROM tracks",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let mut rows: Vec<TrackRow> = Vec::with_capacity(track_ids.len());
+        for chunk in track_ids.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT id, isrc, title, artist_names, duration_ms, cover_url, is_liked FROM tracks WHERE id IN (",
+            );
+            let mut separated = qb.separated(", ");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let mut part: Vec<TrackRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+            rows.append(&mut part);
+        }
         let hydrated: HashMap<String, CanonicalTrack> = self
             .hydrate_tracks(rows)
             .await?
@@ -1172,11 +1262,19 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let source_rows: Vec<TrackSourceRow> = sqlx::query_as(
-            "SELECT track_id, provider, external_id, stream_quality, is_available FROM track_sources",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let mut source_rows: Vec<TrackSourceRow> = Vec::new();
+        for chunk in rows.chunks(400) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT track_id, provider, external_id, stream_quality, is_available FROM track_sources WHERE track_id IN (",
+            );
+            let mut separated = qb.separated(", ");
+            for row in chunk {
+                separated.push_bind(&row.id);
+            }
+            separated.push_unseparated(")");
+            let mut part: Vec<TrackSourceRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+            source_rows.append(&mut part);
+        }
 
         let mut sources_by_track: HashMap<String, Vec<TrackSourceInfo>> = HashMap::new();
         for src in source_rows {
@@ -1247,19 +1345,19 @@ fn parse_artist_sync_status(value: &str) -> Result<ArtistSyncStatus, StorageErro
 
 /// Converts arbitrary user search text into a safe FTS5 prefix query.
 fn sanitize_fts5_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .filter_map(|part| {
-            let cleaned: String = part
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if cleaned.is_empty() {
-                None
+    let split_clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
             } else {
-                Some(format!("\"{cleaned}\"*"))
+                ' '
             }
         })
+        .collect();
+    let tokens: Vec<String> = split_clean
+        .split_whitespace()
+        .map(|tok| format!("\"{tok}\"*"))
         .collect();
 
     if tokens.is_empty() {
@@ -1664,6 +1762,16 @@ async fn upsert_external_artist_tx(
         existing_artists.push((new_id.clone(), ext.clone()));
         new_id
     };
+
+    sqlx::query(
+        "DELETE FROM artist_sources
+         WHERE artist_id = ? AND provider = ?
+           AND (external_id LIKE 'unlinked:%' OR external_id LIKE 'manual:%')",
+    )
+    .bind(&artist_id)
+    .bind(ext.provider.as_str())
+    .execute(&mut **tx)
+    .await?;
 
     let src_id = Uuid::new_v4().to_string();
     sqlx::query(

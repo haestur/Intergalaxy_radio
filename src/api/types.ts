@@ -177,6 +177,13 @@ export interface LibraryIndexedEvent {
   artistsIndexed: number;
 }
 
+export interface LibrarySyncFinishedEvent {
+  succeeded: number;
+  failed: number;
+  expired: number;
+  error: string | null;
+}
+
 export interface SessionExpiredEvent {
   provider: ProviderId;
   reason: string;
@@ -190,12 +197,54 @@ export interface BrowserAuthResult {
 
 export const PROVIDER_META: Record<
   ProviderId,
-  { code: string; label: string; accentClass: string }
+  {
+    code: string;
+    label: string;
+    accentClass: string;
+    badgeBg: string;
+    badgeFg: string;
+  }
 > = {
-  yandex: { code: "YM", label: "Яндекс Музыка", accentClass: "text-amber-300" },
-  vk: { code: "VK", label: "VK Музыка", accentClass: "text-blue-400" },
-  ytmusic: { code: "YT", label: "YouTube Music", accentClass: "text-rose-400" },
-  spotify: { code: "SP", label: "Spotify", accentClass: "text-emerald-400" },
-  soundcloud: { code: "SC", label: "SoundCloud", accentClass: "text-orange-400" },
-  apple: { code: "AM", label: "Apple Music", accentClass: "text-pink-400" },
+  yandex: {
+    code: "YM",
+    label: "Яндекс Музыка",
+    accentClass: "text-amber-300",
+    badgeBg: "#FACC15",
+    badgeFg: "#0F172A",
+  },
+  vk: {
+    code: "VK",
+    label: "VK Музыка",
+    accentClass: "text-blue-400",
+    badgeBg: "#0077FF",
+    badgeFg: "#FFFFFF",
+  },
+  ytmusic: {
+    code: "YT",
+    label: "YouTube Music",
+    accentClass: "text-rose-400",
+    badgeBg: "#FF0033",
+    badgeFg: "#FFFFFF",
+  },
+  spotify: {
+    code: "SP",
+    label: "Spotify",
+    accentClass: "text-emerald-400",
+    badgeBg: "#1DB954",
+    badgeFg: "#082F49",
+  },
+  soundcloud: {
+    code: "SC",
+    label: "SoundCloud",
+    accentClass: "text-orange-400",
+    badgeBg: "#FF5500",
+    badgeFg: "#FFFFFF",
+  },
+  apple: {
+    code: "AM",
+    label: "Apple Music",
+    accentClass: "text-pink-400",
+    badgeBg: "#FA233B",
+    badgeFg: "#FFFFFF",
+  },
 };
