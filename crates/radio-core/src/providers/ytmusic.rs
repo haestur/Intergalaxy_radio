@@ -119,7 +119,7 @@ impl YtMusicProvider {
             .client
             .get(url)
             .header("Range", format!("bytes={start}-{end}"))
-            .timeout(Duration::from_secs(6));
+            .timeout(Duration::from_secs(4));
         for (k, v) in headers {
             req_ranged = req_ranged.header(k, v);
         }
@@ -130,7 +130,7 @@ impl YtMusicProvider {
                     && url.contains("googlevideo.com/videoplayback") =>
             {
                 let ranged_url = append_or_replace_query_range(url, start, end)?;
-                let mut req_q = self.client.get(ranged_url).timeout(Duration::from_secs(6));
+                let mut req_q = self.client.get(ranged_url).timeout(Duration::from_secs(4));
                 for (k, v) in headers {
                     req_q = req_q.header(k, v);
                 }
@@ -144,7 +144,7 @@ impl YtMusicProvider {
                     && (r.status() == reqwest::StatusCode::FORBIDDEN
                         || r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE) =>
             {
-                let mut req_plain = self.client.get(url).timeout(Duration::from_secs(6));
+                let mut req_plain = self.client.get(url).timeout(Duration::from_secs(4));
                 for (k, v) in headers {
                     req_plain = req_plain.header(k, v);
                 }
@@ -239,11 +239,9 @@ impl YtMusicProvider {
             return Ok(());
         }
 
-        let (total_opt, _) = self.probe_range_slice(url, headers, 0, 65_535).await?;
+        let (total_opt, _) = self.probe_range_slice(url, headers, 0, 2_047).await?;
         if total_opt.is_some_and(|total| total > 131_072) {
-            let _ = self
-                .probe_range_slice(url, headers, 65_536, 131_071)
-                .await?;
+            let _ = self.probe_range_slice(url, headers, 65_536, 67_583).await?;
         }
         Ok(())
     }
@@ -577,31 +575,6 @@ impl MusicProvider for YtMusicProvider {
         let attempts = if is_production {
             vec![
                 YtmPlayerAttempt {
-                    label: "ANDROID_MUSIC",
-                    url: "https://music.youtube.com/youtubei/v1/player?prettyPrint=false"
-                        .to_owned(),
-                    user_agent: concat!(
-                        "com.google.android.apps.youtube.music/7.27.52 ",
-                        "(Linux; U; Android 14) gzip"
-                    ),
-                    client_name_id: Some("21"),
-                    client_version: Some("7.27.52"),
-                    use_cookie_auth: false,
-                    auth_origin: "https://music.youtube.com",
-                    send_html5_pref: false,
-                    context: json!({
-                        "client": {
-                            "clientName": "ANDROID_MUSIC",
-                            "clientVersion": "7.27.52",
-                            "androidSdkVersion": 34,
-                            "osName": "Android",
-                            "osVersion": "14",
-                            "hl": "en",
-                            "gl": "US"
-                        }
-                    }),
-                },
-                YtmPlayerAttempt {
                     label: "ANDROID_VR",
                     url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
                     user_agent: concat!(
@@ -628,57 +601,6 @@ impl MusicProvider for YtMusicProvider {
                     }),
                 },
                 YtmPlayerAttempt {
-                    label: "ANDROID_VR_LEGACY",
-                    url: concat!(
-                        "https://music.youtube.com/",
-                        "youtubei/v1/player?prettyPrint=false"
-                    )
-                    .to_owned(),
-                    user_agent: concat!(
-                        "com.google.android.apps.youtube.vr.oculus/1.65.10 ",
-                        "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-                    ),
-                    client_name_id: Some("28"),
-                    client_version: Some("1.65.10"),
-                    use_cookie_auth: false,
-                    auth_origin: "https://music.youtube.com",
-                    send_html5_pref: false,
-                    context: json!({
-                        "client": {
-                            "clientName": "ANDROID_VR",
-                            "clientVersion": "1.65.10",
-                            "deviceMake": "Oculus",
-                            "deviceModel": "Quest 3",
-                            "osName": "Android",
-                            "osVersion": "12L",
-                            "androidSdkVersion": 32,
-                            "hl": "en",
-                            "gl": "US"
-                        }
-                    }),
-                },
-                YtmPlayerAttempt {
-                    label: "MWEB",
-                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
-                    user_agent: concat!(
-                        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 ",
-                        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                    ),
-                    client_name_id: Some("2"),
-                    client_version: Some("2.20250310.01.00"),
-                    use_cookie_auth: !creds.headers.is_empty(),
-                    auth_origin: "https://www.youtube.com",
-                    send_html5_pref: true,
-                    context: json!({
-                        "client": {
-                            "clientName": "MWEB",
-                            "clientVersion": "2.20250310.01.00",
-                            "hl": "en",
-                            "gl": "US"
-                        }
-                    }),
-                },
-                YtmPlayerAttempt {
                     label: "TVHTML5",
                     url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
                     user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
@@ -691,27 +613,6 @@ impl MusicProvider for YtMusicProvider {
                         "client": {
                             "clientName": "TVHTML5",
                             "clientVersion": "7.20251105.10.00",
-                            "hl": "en",
-                            "gl": "US"
-                        }
-                    }),
-                },
-                YtmPlayerAttempt {
-                    label: "ANDROID",
-                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
-                    user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-                    client_name_id: Some("3"),
-                    client_version: Some("20.10.38"),
-                    use_cookie_auth: false,
-                    auth_origin: "https://www.youtube.com",
-                    send_html5_pref: false,
-                    context: json!({
-                        "client": {
-                            "clientName": "ANDROID",
-                            "clientVersion": "20.10.38",
-                            "androidSdkVersion": 34,
-                            "osName": "Android",
-                            "osVersion": "14",
                             "hl": "en",
                             "gl": "US"
                         }
@@ -763,62 +664,6 @@ impl MusicProvider for YtMusicProvider {
                         }
                     }),
                 },
-                YtmPlayerAttempt {
-                    label: "TVHTML5_SIMPLY",
-                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
-                    user_agent: concat!(
-                        "Mozilla/5.0 (CrKey armv7l 1.5.16041) ",
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                    client_name_id: Some("85"),
-                    client_version: Some("2.0"),
-                    use_cookie_auth: false,
-                    auth_origin: "https://www.youtube.com",
-                    send_html5_pref: true,
-                    context: json!({
-                        "client": {
-                            "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                            "clientVersion": "2.0",
-                            "hl": "en",
-                            "gl": "US"
-                        },
-                        "thirdParty": {
-                            "embedUrl": "https://www.youtube.com/"
-                        }
-                    }),
-                },
-                YtmPlayerAttempt {
-                    label: "WEB_SAFARI",
-                    url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false".to_owned(),
-                    user_agent: concat!(
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ",
-                        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
-                    ),
-                    client_name_id: Some("1"),
-                    client_version: Some("2.20250310.01.00"),
-                    use_cookie_auth: !creds.headers.is_empty(),
-                    auth_origin: "https://www.youtube.com",
-                    send_html5_pref: true,
-                    context: json!({
-                        "client": {
-                            "clientName": "WEB",
-                            "clientVersion": "2.20250310.01.00",
-                            "hl": "en",
-                            "gl": "US"
-                        }
-                    }),
-                },
-                YtmPlayerAttempt {
-                    label: "WEB_REMIX",
-                    url: base_player_url.to_string(),
-                    user_agent: BROWSER_UA,
-                    client_name_id: None,
-                    client_version: None,
-                    use_cookie_auth: true,
-                    auth_origin: "https://music.youtube.com",
-                    send_html5_pref: true,
-                    context: Self::innertube_context(),
-                },
             ]
         } else {
             vec![YtmPlayerAttempt {
@@ -835,6 +680,7 @@ impl MusicProvider for YtMusicProvider {
         };
 
         let mut last_reason = String::new();
+        let mut saw_candidates = false;
         for mut attempt in attempts {
             let client_visitor = if is_production && !attempt.use_cookie_auth {
                 self.ensure_visitor_data_for_client(
@@ -887,7 +733,8 @@ impl MusicProvider for YtMusicProvider {
                     &creds,
                     attempt.auth_origin,
                 )?
-                .header("User-Agent", attempt.user_agent);
+                .header("User-Agent", attempt.user_agent)
+                .timeout(Duration::from_secs(5));
                 if let Some(cid) = attempt.client_name_id {
                     builder = builder.header("X-Youtube-Client-Name", cid);
                 }
@@ -899,7 +746,8 @@ impl MusicProvider for YtMusicProvider {
                 let mut builder = self
                     .client
                     .post(parsed_url)
-                    .header("User-Agent", attempt.user_agent);
+                    .header("User-Agent", attempt.user_agent)
+                    .timeout(Duration::from_secs(5));
                 if let Some(cid) = attempt.client_name_id {
                     builder = builder.header("X-YouTube-Client-Name", cid);
                 }
@@ -936,7 +784,10 @@ impl MusicProvider for YtMusicProvider {
                 continue;
             }
 
-            for candidate in candidates {
+            if !candidates.is_empty() {
+                saw_candidates = true;
+            }
+            for candidate in candidates.into_iter().take(2) {
                 match self.verify_stream_playable(&candidate).await {
                     Ok(()) => return Ok(candidate),
                     Err(err) => {
@@ -946,10 +797,13 @@ impl MusicProvider for YtMusicProvider {
             }
         }
 
-        if is_production {
+        if is_production && !saw_candidates {
             if let Some(watch_player) = self.fetch_watch_player_response(external_id, &creds).await
             {
-                for candidate in collect_streams_from_player(watch_player, BROWSER_UA) {
+                for candidate in collect_streams_from_player(watch_player, BROWSER_UA)
+                    .into_iter()
+                    .take(2)
+                {
                     match self.verify_stream_playable(&candidate).await {
                         Ok(()) => return Ok(candidate),
                         Err(err) => {

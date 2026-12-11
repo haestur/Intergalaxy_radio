@@ -23,6 +23,7 @@ const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_os = "android"))]
 const MAX_NATIVE_AUDIO_BYTES: usize = 24 * 1024 * 1024;
 const MAX_ALLOWED_HLS_URLS: usize = 2048;
+const MAX_PROXY_TARGETS: usize = 8;
 
 #[derive(Clone)]
 enum ProxyTarget {
@@ -42,7 +43,7 @@ struct ProxyState {
     port: u16,
     http: reqwest::Client,
     stream_http: reqwest::Client,
-    active_target: RwLock<Option<ProxyTarget>>,
+    targets: RwLock<VecDeque<(u64, ProxyTarget)>>,
     allowed_hls_urls: RwLock<AllowedUrlSet>,
     stream_seq: AtomicU64,
     last_diagnostic: RwLock<Option<String>>,
@@ -86,7 +87,7 @@ mod desktop_rodio {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rodio::{Decoder, OutputStream, Sink};
+    use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
     use tracing::warn;
 
     enum RodioCmd {
@@ -107,69 +108,40 @@ mod desktop_rodio {
 
     pub struct DesktopRodioHandle {
         cmd_tx: Sender<RodioCmd>,
-        available: Arc<AtomicBool>,
         playing_or_paused: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         position_ms: Arc<AtomicU64>,
-        init_error: Arc<std::sync::Mutex<Option<String>>>,
     }
 
     impl DesktopRodioHandle {
         pub fn spawn() -> Self {
             let (cmd_tx, cmd_rx) = mpsc::channel::<RodioCmd>();
-            let available = Arc::new(AtomicBool::new(false));
             let playing_or_paused = Arc::new(AtomicBool::new(false));
             let finished = Arc::new(AtomicBool::new(false));
             let position_ms = Arc::new(AtomicU64::new(0));
-            let init_error = Arc::new(std::sync::Mutex::new(None));
 
-            let avail_clone = Arc::clone(&available);
             let active_clone = Arc::clone(&playing_or_paused);
             let fin_clone = Arc::clone(&finished);
             let pos_clone = Arc::clone(&position_ms);
-            let err_clone = Arc::clone(&init_error);
 
             let spawn_res = std::thread::Builder::new()
                 .name("rodio-audio".to_owned())
                 .spawn(move || {
-                    run_rodio_loop(
-                        cmd_rx,
-                        avail_clone,
-                        active_clone,
-                        fin_clone,
-                        pos_clone,
-                        err_clone,
-                    );
+                    run_rodio_loop(cmd_rx, active_clone, fin_clone, pos_clone);
                 });
             if let Err(err) = spawn_res {
                 warn!("failed to spawn desktop rodio thread: {err}");
-                if let Ok(mut guard) = init_error.lock() {
-                    *guard = Some(err.to_string());
-                }
             }
 
             Self {
                 cmd_tx,
-                available,
                 playing_or_paused,
                 finished,
                 position_ms,
-                init_error,
             }
-        }
-
-        pub fn is_available(&self) -> bool {
-            self.available.load(Ordering::Relaxed)
-        }
-
-        pub fn init_error(&self) -> Option<String> {
-            self.init_error.lock().ok().and_then(|guard| guard.clone())
         }
 
         pub fn play_bytes(&self, bytes: Vec<u8>, volume: f32) -> Result<(), String> {
-            if !self.is_available() {
-                return Err("desktop audio output device unavailable".to_owned());
-            }
             let (reply_tx, reply_rx) = mpsc::channel();
             self.cmd_tx
                 .send(RodioCmd::Load {
@@ -211,6 +183,8 @@ mod desktop_rodio {
         }
 
         pub fn stop(&self) {
+            self.finished.store(false, Ordering::Relaxed);
+            self.playing_or_paused.store(false, Ordering::Relaxed);
             let _ = self.cmd_tx.send(RodioCmd::Stop);
         }
 
@@ -223,32 +197,77 @@ mod desktop_rodio {
         }
 
         pub fn is_finished(&self) -> bool {
-            self.finished.load(Ordering::Relaxed)
+            self.finished.swap(false, Ordering::Relaxed)
         }
+    }
+
+    fn ensure_output(
+        output: &mut Option<(OutputStream, OutputStreamHandle)>,
+    ) -> Result<&OutputStreamHandle, String> {
+        if output.is_none() {
+            match OutputStream::try_default() {
+                Ok(out) => {
+                    *output = Some(out);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    warn!("rodio output stream unavailable: {msg}");
+                    return Err(msg);
+                }
+            }
+        }
+        output
+            .as_ref()
+            .map(|(_, handle)| handle)
+            .ok_or_else(|| "audio output handle missing".to_owned())
+    }
+
+    fn load_sink_with_recovery(
+        output: &mut Option<(OutputStream, OutputStreamHandle)>,
+        bytes: Vec<u8>,
+        volume: f32,
+    ) -> Result<Sink, String> {
+        let first_attempt = {
+            let handle = ensure_output(output)?;
+            Sink::try_new(handle).map_err(|err| format!("sink init failed: {err}"))
+        };
+
+        let new_sink = match first_attempt {
+            Ok(s) => s,
+            Err(first_err) => {
+                // Re-open default OS output stream once in case audio device was unplugged/changed.
+                *output = None;
+                let handle = ensure_output(output)?;
+                Sink::try_new(handle).map_err(|err| {
+                    *output = None;
+                    format!("{first_err}; retry: {err}")
+                })?
+            }
+        };
+
+        let decoder = Decoder::new(Cursor::new(bytes))
+            .map_err(|err| format!("decoder init failed: {err}"))?;
+        new_sink.set_volume(volume.clamp(0.0, 1.0));
+        new_sink.append(decoder);
+        new_sink.play();
+        Ok(new_sink)
     }
 
     fn run_rodio_loop(
         cmd_rx: mpsc::Receiver<RodioCmd>,
-        available: Arc<AtomicBool>,
         playing_or_paused: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
         position_ms: Arc<AtomicU64>,
-        init_error: Arc<std::sync::Mutex<Option<String>>>,
     ) {
-        let output = match OutputStream::try_default() {
-            Ok(out) => out,
-            Err(err) => {
-                warn!("rodio output stream unavailable, falling back to webview audio: {err}");
-                if let Ok(mut guard) = init_error.lock() {
-                    *guard = Some(err.to_string());
+        let mut output: Option<(OutputStream, OutputStreamHandle)> =
+            match OutputStream::try_default() {
+                Ok(out) => Some(out),
+                Err(err) => {
+                    warn!("rodio output stream initially unavailable: {err}");
+                    None
                 }
-                drain_unavailable_loop(cmd_rx);
-                return;
-            }
-        };
-        let (_stream, stream_handle) = output;
+            };
         let mut sink: Option<Sink> = None;
-        available.store(true, Ordering::Relaxed);
 
         loop {
             match cmd_rx.recv_timeout(Duration::from_millis(200)) {
@@ -265,18 +284,11 @@ mod desktop_rodio {
                         playing_or_paused.store(false, Ordering::Relaxed);
                         position_ms.store(0, Ordering::Relaxed);
 
-                        let res = (|| {
-                            let decoder = Decoder::new(Cursor::new(bytes))
-                                .map_err(|err| format!("decoder init failed: {err}"))?;
-                            let new_sink = Sink::try_new(&stream_handle)
-                                .map_err(|err| format!("sink init failed: {err}"))?;
-                            new_sink.set_volume(volume.clamp(0.0, 1.0));
-                            new_sink.append(decoder);
-                            new_sink.play();
-                            sink = Some(new_sink);
-                            playing_or_paused.store(true, Ordering::Relaxed);
-                            Ok(())
-                        })();
+                        let res =
+                            load_sink_with_recovery(&mut output, bytes, volume).map(|loaded| {
+                                sink = Some(loaded);
+                                playing_or_paused.store(true, Ordering::Relaxed);
+                            });
                         let _ = reply.send(res);
                     }
                     RodioCmd::Pause => {
@@ -330,17 +342,6 @@ mod desktop_rodio {
             }
         }
     }
-
-    fn drain_unavailable_loop(cmd_rx: mpsc::Receiver<RodioCmd>) {
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                RodioCmd::Load { reply, .. } | RodioCmd::Seek { reply, .. } => {
-                    let _ = reply.send(Err("desktop audio output unavailable".to_owned()));
-                }
-                RodioCmd::Pause | RodioCmd::Resume | RodioCmd::SetVolume(_) | RodioCmd::Stop => {}
-            }
-        }
-    }
 }
 
 /// Hybrid audio backend combining Desktop `rodio` decoding and an authenticated HTTP proxy.
@@ -387,7 +388,7 @@ impl HybridAudioSink {
             port,
             http,
             stream_http,
-            active_target: RwLock::new(None),
+            targets: RwLock::new(VecDeque::with_capacity(MAX_PROXY_TARGETS)),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
             stream_seq: AtomicU64::new(0),
             last_diagnostic: RwLock::new(None),
@@ -439,6 +440,16 @@ impl HybridAudioSink {
         )
     }
 
+    async fn push_proxy_target(&self, target: ProxyTarget) -> u64 {
+        let seq = self.proxy.stream_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut guard = self.proxy.targets.write().await;
+        guard.push_back((seq, target));
+        while guard.len() > MAX_PROXY_TARGETS {
+            guard.pop_front();
+        }
+        seq
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     async fn set_proxy_target(&self, url: String, headers: HashMap<String, String>) -> u64 {
         self.set_proxy_target_with_mime(url, headers, String::new())
@@ -452,30 +463,26 @@ impl HybridAudioSink {
         fallback_mime: String,
     ) -> u64 {
         self.proxy.allowed_hls_urls.write().await.clear();
-        let mut guard = self.proxy.active_target.write().await;
-        *guard = Some(ProxyTarget::Remote {
+        self.push_proxy_target(ProxyTarget::Remote {
             url,
             headers,
             fallback_mime,
-        });
-        self.proxy.stream_seq.fetch_add(1, Ordering::Relaxed) + 1
+        })
+        .await
     }
 
     #[cfg(not(target_os = "android"))]
     async fn set_buffered_target(&self, bytes: Arc<Vec<u8>>, content_type: String) -> u64 {
         self.proxy.allowed_hls_urls.write().await.clear();
-        let mut guard = self.proxy.active_target.write().await;
-        *guard = Some(ProxyTarget::Buffered {
+        self.push_proxy_target(ProxyTarget::Buffered {
             bytes,
             content_type,
-        });
-        self.proxy.stream_seq.fetch_add(1, Ordering::Relaxed) + 1
+        })
+        .await
     }
 
     async fn clear_proxy_target(&self) {
-        self.proxy.allowed_hls_urls.write().await.clear();
-        let mut guard = self.proxy.active_target.write().await;
-        *guard = None;
+        // Keep recent `seq` slots alive in `targets` so draining `<audio>` sockets never get a spurious 403.
     }
 
     #[cfg(not(target_os = "android"))]
@@ -739,11 +746,23 @@ impl AudioSink for HybridAudioSink {
         let mut prebuffer_err: Option<String> = None;
 
         #[cfg(not(target_os = "android"))]
-        let is_googlevideo = url.contains("googlevideo.com/videoplayback");
-        #[cfg(not(target_os = "android"))]
-        if (!browser_only && self.rodio.is_available()) || (!is_hls && is_googlevideo) {
+        {
+            let mut rodio_err: Option<String> = None;
             let native_bytes = if is_hls {
-                Some(self.fetch_hls_audio_bytes(url, headers).await?)
+                match self.fetch_hls_audio_bytes(url, headers).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                            self.record_diagnostic(format!("fmt={format} host={host} {msg}"))
+                                .await;
+                            return Err(err);
+                        }
+                        debug!("hls prebuffer skipped, streaming via proxy: {msg}");
+                        prebuffer_err = Some(msg);
+                        None
+                    }
+                }
             } else {
                 match self.fetch_direct_bytes(url, headers).await {
                     Ok(bytes) => Some(bytes),
@@ -761,7 +780,7 @@ impl AudioSink for HybridAudioSink {
                 }
             };
             if let Some(bytes) = native_bytes {
-                if !browser_only && self.rodio.is_available() {
+                if !browser_only {
                     let volume = self.current_volume();
                     match self.rodio.play_bytes(bytes.clone(), volume) {
                         Ok(()) => {
@@ -772,17 +791,10 @@ impl AudioSink for HybridAudioSink {
                             return Ok(None);
                         }
                         Err(err) => {
-                            #[cfg(not(target_os = "macos"))]
-                            if is_hls {
-                                self.record_diagnostic(format!(
-                                    "mode=hls-rodio fmt={format} {err}"
-                                ))
-                                .await;
-                                return Err(PlayerError::AudioBackend(err));
-                            }
                             debug!(
                                 "native rodio playback unavailable, serving buffered proxy: {err}"
                             );
+                            rodio_err = Some(err);
                         }
                     }
                 }
@@ -792,10 +804,15 @@ impl AudioSink for HybridAudioSink {
                 let seq = self
                     .set_buffered_target(Arc::new(bytes), mime.clone())
                     .await;
-                self.record_diagnostic(format!(
-                    "mode=buffered fmt={format} mime={mime} bytes={len} host={host}"
-                ))
-                .await;
+                let note = match rodio_err {
+                    Some(err) => format!(
+                        "mode=buffered fmt={format} mime={mime} bytes={len} host={host} rodio={err}"
+                    ),
+                    None => {
+                        format!("mode=buffered fmt={format} mime={mime} bytes={len} host={host}")
+                    }
+                };
+                self.record_diagnostic(note).await;
                 return Ok(Some(self.proxy_url_for(seq, false)));
             }
         }
@@ -831,19 +848,7 @@ impl AudioSink for HybridAudioSink {
                 Some(reason) => {
                     format!("mode=remote fmt={format} mime={mime} host={host} pre={reason}")
                 }
-                None => {
-                    let rodio_reason = if !self.rodio.is_available() {
-                        self.rodio.init_error()
-                    } else {
-                        None
-                    };
-                    match rodio_reason {
-                        Some(err) => {
-                            format!("mode=remote fmt={format} mime={mime} host={host} rodio={err}")
-                        }
-                        None => format!("mode=remote fmt={format} mime={mime} host={host}"),
-                    }
-                }
+                None => format!("mode=remote fmt={format} mime={mime} host={host}"),
             };
             self.record_diagnostic(note).await;
             Ok(Some(self.proxy_url_for(seq, is_hls)))
@@ -1790,10 +1795,26 @@ async fn resolve_authorized_url(
     path: &str,
     query: &str,
 ) -> Option<ResolvedProxyTarget> {
-    let active = proxy.active_target.read().await.clone()?;
+    let targets = proxy.targets.read().await;
     let stream_prefix = format!("/stream/{}", proxy.token);
     if path == stream_prefix || path.starts_with(&format!("{stream_prefix}/")) {
-        return match active {
+        let rest = path
+            .strip_prefix(&stream_prefix)
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let requested_seq = rest
+            .split('/')
+            .next()
+            .and_then(|seg| seg.parse::<u64>().ok());
+        let selected = match requested_seq {
+            Some(seq) => targets
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == seq)
+                .map(|(_, t)| t.clone()),
+            None => targets.back().map(|(_, t)| t.clone()),
+        }?;
+        return match selected {
             ProxyTarget::Remote {
                 url,
                 headers,
@@ -1808,14 +1829,14 @@ async fn resolve_authorized_url(
 
     let hls_prefix = format!("/hls/{}", proxy.token);
     if path == hls_prefix {
-        let ProxyTarget::Remote {
-            headers,
-            fallback_mime,
-            ..
-        } = active
-        else {
-            return None;
-        };
+        let (headers, fallback_mime) = targets.iter().rev().find_map(|(_, t)| match t {
+            ProxyTarget::Remote {
+                headers,
+                fallback_mime,
+                ..
+            } => Some((headers.clone(), fallback_mime.clone())),
+            ProxyTarget::Buffered { .. } => None,
+        })?;
         let encoded = query
             .split('&')
             .filter_map(|pair| pair.split_once('='))
@@ -2007,7 +2028,9 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
       let ready = false;
       let pendingCmds = [];
       let desiredVolume = 100;
+      let shouldPlay = false;
       let tickTimer = null;
+      let kickTimer = null;
 
       function emit(payload) {
         try {
@@ -2026,6 +2049,36 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
           clearInterval(tickTimer);
           tickTimer = null;
         }
+      }
+
+      function clearKick() {
+        if (kickTimer !== null) {
+          clearTimeout(kickTimer);
+          kickTimer = null;
+        }
+      }
+
+      function scheduleAutoplayKick() {
+        clearKick();
+        if (!shouldPlay) return;
+        kickTimer = setTimeout(function () {
+          if (!player || !ready || !shouldPlay) return;
+          try {
+            const st = player.getPlayerState();
+            if (st === -1 || st === 5) {
+              player.mute();
+              player.playVideo();
+              setTimeout(function () {
+                try {
+                  if (player && ready) {
+                    player.unMute();
+                    player.setVolume(desiredVolume);
+                  }
+                } catch (_) {}
+              }, 180);
+            }
+          } catch (_) {}
+        }, 1200);
       }
 
       function startTicker() {
@@ -2066,14 +2119,25 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
             const startSec = typeof msg.startSeconds === "number" && Number.isFinite(msg.startSeconds)
               ? Math.max(0, msg.startSeconds)
               : 0;
-            if (msg.autoplay !== false) {
+            shouldPlay = msg.autoplay !== false;
+            if (shouldPlay) {
+              player.unMute();
+              player.setVolume(desiredVolume);
               player.loadVideoById({ videoId: vid, startSeconds: startSec });
+              scheduleAutoplayKick();
             } else {
+              clearKick();
               player.cueVideoById({ videoId: vid, startSeconds: startSec });
             }
           } else if (msg.cmd === "play") {
+            shouldPlay = true;
+            player.unMute();
+            player.setVolume(desiredVolume);
             player.playVideo();
+            scheduleAutoplayKick();
           } else if (msg.cmd === "pause") {
+            shouldPlay = false;
+            clearKick();
             player.pauseVideo();
           } else if (msg.cmd === "seek") {
             const pos = typeof msg.positionSec === "number" && Number.isFinite(msg.positionSec)
@@ -2083,6 +2147,8 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
           } else if (msg.cmd === "volume") {
             player.setVolume(desiredVolume);
           } else if (msg.cmd === "stop") {
+            shouldPlay = false;
+            clearKick();
             stopTicker();
             player.stopVideo();
           }
@@ -2133,6 +2199,9 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
                 currentTime = Number(player.getCurrentTime() || 0);
                 duration = Number(player.getDuration() || 0);
               } catch (_) {}
+              if (st === 1 || st === 3) {
+                clearKick();
+              }
               if (st === 1) {
                 startTicker();
               } else {
@@ -2145,6 +2214,7 @@ const YT_PLAYER_BRIDGE_HTML: &str = r#"<!doctype html>
               }
             },
             onError: function (ev) {
+              clearKick();
               stopTicker();
               const code = ev && typeof ev.data === "number" ? ev.data : -1;
               emit({ event: "error", code: code });
@@ -2176,18 +2246,23 @@ mod tests {
 
     #[tokio::test]
     async fn rewrites_hls_manifest_and_whitelists_segments() {
+        let mut initial_targets = VecDeque::new();
+        initial_targets.push_back((
+            1,
+            ProxyTarget::Remote {
+                url: "https://cdn.example.com/hls/master.m3u8".to_owned(),
+                headers: HashMap::new(),
+                fallback_mime: String::new(),
+            },
+        ));
         let state = ProxyState {
             token: "secret123".to_owned(),
             port: 43210,
             http: reqwest::Client::new(),
             stream_http: reqwest::Client::new(),
-            active_target: RwLock::new(Some(ProxyTarget::Remote {
-                url: "https://cdn.example.com/hls/master.m3u8".to_owned(),
-                headers: HashMap::new(),
-                fallback_mime: String::new(),
-            })),
+            targets: RwLock::new(initial_targets),
             allowed_hls_urls: RwLock::new(AllowedUrlSet::default()),
-            stream_seq: AtomicU64::new(0),
+            stream_seq: AtomicU64::new(1),
             last_diagnostic: RwLock::new(None),
         };
         let manifest = concat!(
@@ -2285,6 +2360,29 @@ mod tests {
         let html = ok.text().await.expect("html");
         assert!(html.contains("https://www.youtube.com/iframe_api"));
         assert!(!html.contains("<script>\""));
+    }
+
+    #[tokio::test]
+    async fn proxy_retains_recent_seq_targets_across_stop_and_switch() {
+        let sink = HybridAudioSink::new().await.expect("sink");
+        let seq1 = sink
+            .set_buffered_target(Arc::new(b"track-one".to_vec()), "audio/mpeg".to_owned())
+            .await;
+        let url1 = sink.proxy_url_for(seq1, false);
+        sink.stop().await.expect("stop");
+        let seq2 = sink
+            .set_buffered_target(Arc::new(b"track-two".to_vec()), "audio/mpeg".to_owned())
+            .await;
+        let url2 = sink.proxy_url_for(seq2, false);
+
+        let client = reqwest::Client::new();
+        let r1 = client.get(url1).send().await.expect("r1");
+        assert_eq!(r1.status().as_u16(), 200);
+        assert_eq!(r1.text().await.expect("b1"), "track-one");
+
+        let r2 = client.get(url2).send().await.expect("r2");
+        assert_eq!(r2.status().as_u16(), 200);
+        assert_eq!(r2.text().await.expect("b2"), "track-two");
     }
 
     #[cfg(not(target_os = "android"))]

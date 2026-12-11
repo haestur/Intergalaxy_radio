@@ -86,20 +86,20 @@ function getAudioElement(): HTMLAudioElement | null {
   });
 
   el.addEventListener("error", () => {
-    const failedUrl = loadedStreamUrl;
-    if (!failedUrl) return;
-    const code = el.error?.code;
-    const suffix = code ? ` (код ${code})` : "";
-    const baseMsg = `Ошибка воспроизведения аудиопотока${suffix}`;
-    setPlaybackError(baseMsg);
-    void tauriApi
-      .getAudioDiagnostic()
-      .then((diag) => {
-        if (diag && loadedStreamUrl === failedUrl) {
-          setPlaybackError(`${baseMsg} [${diag}]`);
-        }
-      })
-      .catch(() => {});
+      const failedUrl = loadedStreamUrl;
+      if (!failedUrl || el.getAttribute("src") !== failedUrl) return;
+      const code = el.error?.code;
+      const suffix = code ? ` (код ${code})` : "";
+      const baseMsg = `Ошибка воспроизведения аудиопотока${suffix}`;
+      setPlaybackError(baseMsg);
+      void tauriApi
+        .getAudioDiagnostic()
+        .then((diag) => {
+          if (diag && loadedStreamUrl === failedUrl) {
+            setPlaybackError(`${baseMsg} [${diag}]`);
+          }
+        })
+        .catch(() => {});
   });
 
   audioEl = el;
@@ -234,9 +234,9 @@ function ensureYtIframe(baseUrl: string): HTMLIFrameElement | null {
   iframe.style.position = "fixed";
   iframe.style.right = "0";
   iframe.style.bottom = "0";
-  iframe.style.width = "2px";
-  iframe.style.height = "2px";
-  iframe.style.opacity = "0.01";
+  iframe.style.width = "240px";
+  iframe.style.height = "200px";
+  iframe.style.opacity = "0.001";
   iframe.style.pointerEvents = "none";
   iframe.style.border = "0";
   iframe.style.zIndex = "-1";
@@ -331,6 +331,22 @@ function syncYtWebPlayback(next: PlayerStateDto): void {
   }
 }
 
+function disposeAudioElement(): void {
+  const el = audioEl;
+  loadedStreamUrl = null;
+  loadedPlaybackKey = null;
+  lastProgressSyncMs = 0;
+  if (!el) return;
+  el.pause();
+  el.removeAttribute("src");
+  el.load();
+}
+
+function stopOutputsBeforeSwitch(): void {
+  disposeAudioElement();
+  stopYtWebPlayback();
+}
+
 function syncAudioElement(next: PlayerStateDto): void {
   const el = getAudioElement();
   if (!el) return;
@@ -338,11 +354,7 @@ function syncAudioElement(next: PlayerStateDto): void {
   const streamUrl = next.activeStreamUrl ?? null;
   if (!streamUrl || next.status === "stopped") {
     if (loadedStreamUrl !== null || loadedPlaybackKey !== null) {
-      el.pause();
-      el.removeAttribute("src");
-      el.load();
-      loadedStreamUrl = null;
-      loadedPlaybackKey = null;
+      disposeAudioElement();
     }
     return;
   }
@@ -351,12 +363,9 @@ function syncAudioElement(next: PlayerStateDto): void {
   const playbackKey = `${next.currentTrack?.id ?? ""}|${next.activeProvider ?? ""}|${streamUrl}`;
 
   if (loadedPlaybackKey !== playbackKey || loadedStreamUrl !== streamUrl) {
+    disposeAudioElement();
     loadedStreamUrl = streamUrl;
     loadedPlaybackKey = playbackKey;
-    lastProgressSyncMs = 0;
-    el.pause();
-    el.removeAttribute("src");
-    el.load();
     el.src = streamUrl;
     if (next.positionMs > 0) {
       el.currentTime = next.positionMs / 1000;
@@ -402,6 +411,7 @@ export async function playTracks(
 ): Promise<void> {
   if (tracks.length === 0) return;
   setPlaybackError(null);
+  stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.playTracks(
       tracks,
@@ -421,6 +431,7 @@ export async function playQueue(
 ): Promise<void> {
   if (trackIds.length === 0) return;
   setPlaybackError(null);
+  stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.playQueue(
       trackIds,
@@ -438,6 +449,7 @@ export async function selectTrackSource(
   provider: ProviderId,
 ): Promise<void> {
   setPlaybackError(null);
+  stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.selectPlayerSource(trackId, provider);
     applyPlayerEvent(next);
@@ -458,6 +470,7 @@ export async function togglePause(): Promise<void> {
 
 export async function nextTrack(): Promise<void> {
   setPlaybackError(null);
+  stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.nextPlayerTrack();
     applyPlayerEvent(next);
@@ -468,6 +481,7 @@ export async function nextTrack(): Promise<void> {
 
 export async function previousTrack(): Promise<void> {
   setPlaybackError(null);
+  stopOutputsBeforeSwitch();
   try {
     const next = await tauriApi.previousPlayerTrack();
     applyPlayerEvent(next);
